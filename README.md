@@ -90,9 +90,17 @@ Also good to know:
 ## Storage
 
 Snapshots live in `~/.undocmd` (or `$UNDOCMD_HOME`). On APFS, Btrfs and XFS they
-use copy-on-write, so they are fast and take almost no space. Elsewhere, for
-example on ext4, files are copied. Files that did not change since the previous
-snapshot of the same folder are stored only once.
+use copy-on-write, so they take almost no extra space. Elsewhere, for example on
+ext4, files are copied. Files that did not change since the previous snapshot of
+the same folder are stored only once.
+
+The first snapshot of a folder takes the longest. Measured once on GitHub's
+standard runners with 4 kB files:
+
+| Files | Linux (ext4), first / next | macOS (APFS), first / next |
+|---:|---:|---:|
+| 10,000 | 0.4 s / under 0.1 s | 1.8 s / 0.1 s |
+| 100,000 | 3.9 s / 0.4 s | 41 s / 6 s |
 
 Snapshots can contain passwords, just like your project does. Folders are
 readable only by you (0700, files 0600). See [SECURITY.md](SECURITY.md).
