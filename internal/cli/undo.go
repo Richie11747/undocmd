@@ -88,6 +88,11 @@ func undoCmd(args []string) error {
 			break
 		}
 	}
+	if unfinished != nil && len(files) > 0 {
+		if err := covered(st, unfinished, everything, changes); err != nil {
+			return err
+		}
+	}
 	fmt.Printf("Undo run %d: %s (%s)\n", m.ID, command(m), when(m.Started))
 	if m.Status != store.StatusDone {
 		fmt.Println("undocmd was killed during this run, so it cannot tell your later edits from the")
@@ -163,6 +168,28 @@ func undoCmd(args []string) error {
 		return err
 	}
 	fmt.Println("Done. To reverse this: undocmd redo")
+	return nil
+}
+
+// covered refuses to continue a killed undo with fewer files than it had,
+// because the others would stay half restored.
+func covered(st *store.Store, old *store.Meta, all, selected []store.Change) error {
+	began, err := st.Changes(old.ID)
+	if err != nil {
+		return err
+	}
+	left := map[store.Key]bool{}
+	for i := range all {
+		left[all[i].Key()] = true
+	}
+	for i := range selected {
+		delete(left, selected[i].Key())
+	}
+	for i := range began {
+		if left[began[i].Key()] {
+			return fmt.Errorf("an undo or redo of run %[1]d was interrupted; finish it first with undocmd undo %[1]d or undocmd redo", old.Target)
+		}
+	}
 	return nil
 }
 

@@ -419,6 +419,85 @@ func TestConflict(t *testing.T) {
 	}
 }
 
+func TestFileInDeletedFolder(t *testing.T) {
+	e := setup(t)
+	e.write("src/deep/a", "1")
+	e.write("src/b", "1")
+	os.Chmod(e.path("src"), 0o750)
+	e.sh(`rm -r src`)
+	e.ok("undo", "--file", "src/deep/a")
+	if e.read("src/deep/a") != "1" {
+		t.Fatal("not restored")
+	}
+	if _, err := os.Stat(e.path("src/b")); err == nil {
+		t.Fatal("src/b was not asked for")
+	}
+	if i, _ := os.Stat(e.path("src")); i.Mode().Perm() != 0o750 {
+		t.Fatalf("src has mode %v", i.Mode())
+	}
+	e.ok("redo")
+	if _, err := os.Stat(e.path("src")); err == nil {
+		t.Fatal("redo left src")
+	}
+	// A file that took the place of the folder was not asked for either.
+	e.ok("undo")
+	e.sh(`rm -r src; echo file > src`)
+	if out, code := e.try("undo", "--file", "src/b"); code != 1 || !strings.Contains(out, "CONFLICT src ") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+	if e.read("src") != "file\n" {
+		t.Fatal("src was overwritten")
+	}
+}
+
+// Undo only resets the time of a file whose content is right. Editing it later
+// is a conflict for redo like any other edit.
+func TestEditAfterTimeReset(t *testing.T) {
+	e := setup(t)
+	e.write("a", "1")
+	e.sh(`touch -t 200001020304 a`)
+	e.ok("undo")
+	e.write("a", "my own edit")
+	if out, code := e.try("redo"); code != 1 || !strings.Contains(out, "CONFLICT a (edited") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+	if e.read("a") != "my own edit" {
+		t.Fatal("edit lost")
+	}
+}
+
+func TestKilledUndoThenOnlyOneFile(t *testing.T) {
+	e := setup(t)
+	fill(e)
+	before := tree(t, e.dir, true)
+	e.sh(mess)
+	after := tree(t, e.dir, false)
+	e.fault = "apply:3"
+	if !e.killed("undo") {
+		t.Fatal("was not killed")
+	}
+	e.fault = ""
+	half := tree(t, e.dir, true)
+	if out, code := e.try("undo", "--file", "a.txt"); code != 1 || !strings.Contains(out, "was interrupted") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+	same(t, "refused", half, tree(t, e.dir, true))
+	e.ok("undo")
+	same(t, "undo", before, tree(t, e.dir, true))
+	e.ok("redo")
+	same(t, "redo", after, tree(t, e.dir, false))
+	// The same selection as before can be finished.
+	e.fault = "staged:1"
+	if !e.killed("undo", "--file", "a.txt") {
+		t.Fatal("was not killed")
+	}
+	e.fault = ""
+	e.ok("undo", "--file", "a.txt")
+	if e.read("a.txt") != "one\ntwo\nthree\n" {
+		t.Fatal("not restored")
+	}
+}
+
 func TestNewFolderWithMyFilesStays(t *testing.T) {
 	e := setup(t)
 	e.write("a", "1")

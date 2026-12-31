@@ -6,8 +6,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func reflink(src *os.File, dst string) (bool, error) {
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+func reflink(src *os.File, dir int, name string) (bool, error) {
+	out, err := create(dir, name)
 	if err != nil {
 		return false, err
 	}
@@ -16,7 +16,7 @@ func reflink(src *os.File, dst string) (bool, error) {
 	if err == nil && cerr == nil {
 		return true, nil
 	}
-	os.Remove(dst)
+	unix.Unlinkat(dir, name, 0)
 	if err == nil {
 		return false, cerr
 	}

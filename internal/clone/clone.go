@@ -12,21 +12,38 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// File copies the open file src to the new file dst (mode 0600) and reports
-// whether copy-on-write was used. dst must not exist.
-func File(src *os.File, dst string) (cow bool, err error) {
-	if cow, err := reflink(src, dst); cow || err != nil {
+// Cwd as dir means that the name is an ordinary path.
+const Cwd = unix.AT_FDCWD
+
+// File copies the open file src to the new file name (mode 0600) in the open
+// folder dir and reports whether copy-on-write was used. The file must not
+// exist. Working relative to dir means that nobody can redirect the write by
+// swapping the folder for a symlink.
+func File(src *os.File, dir int, name string) (cow bool, err error) {
+	if cow, err := reflink(src, dir, name); cow || err != nil {
 		return cow, err
 	}
-	return false, Copy(src, dst)
+	return false, plain(src, dir, name)
 }
 
-// Copy always copies the bytes.
-func Copy(src *os.File, dst string) (err error) {
+func create(dir int, name string) (*os.File, error) {
+	const flags = unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	for {
+		fd, err := unix.Openat(dir, name, flags, 0o600)
+		if err == nil {
+			return os.NewFile(uintptr(fd), name), nil
+		}
+		if err != unix.EINTR {
+			return nil, &os.PathError{Op: "create", Path: name, Err: err}
+		}
+	}
+}
+
+func plain(src *os.File, dir int, name string) (err error) {
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	out, err := create(dir, name)
 	if err != nil {
 		return err
 	}
@@ -35,7 +52,7 @@ func Copy(src *os.File, dst string) (err error) {
 			err = cerr
 		}
 		if err != nil {
-			os.Remove(dst)
+			unix.Unlinkat(dir, name, 0)
 		}
 	}()
 	_, err = io.Copy(out, src)
@@ -51,9 +68,9 @@ func unsupported(err error) bool {
 	return false
 }
 
-// Works reports whether copy-on-write works between src and dst. It leaves dst
-// behind on success.
+// Works reports whether copy-on-write works between src and the path dst. It
+// leaves dst behind on success.
 func Works(src *os.File, dst string) bool {
-	cow, err := reflink(src, dst)
+	cow, err := reflink(src, Cwd, dst)
 	return err == nil && cow
 }

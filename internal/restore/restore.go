@@ -143,6 +143,11 @@ func (p *Plan) build() error {
 	p.Ops = p.sorted()
 	for _, o := range p.Ops {
 		if o.Want != nil && !o.TimeOnly && o.Want.Kind == fsx.File {
+			if o.Want.Object == "" && len(p.Conflicts) > 0 {
+				// Only its time was reset, so nothing was saved. Now it was
+				// edited, and the conflict says so.
+				continue
+			}
 			fi, err := os.Lstat(p.job.Store.Object(o.Want.Object))
 			if o.Want.Object == "" || err != nil || fi.Size() != o.Want.Size {
 				return fmt.Errorf("the saved content of %s is missing or damaged; nothing was changed", p.full(o.key()))
@@ -304,7 +309,9 @@ func (p *Plan) needDir(k store.Key, changes map[store.Key]*store.Change) error {
 		want = &store.Entry{Root: k.Root, Path: store.Raw(k.Path), Kind: fsx.Dir, Mode: 0o755}
 	}
 	p.ops[k] = &Op{Root: k.Root, Path: k.Path, Cur: cur, Want: want}
-	expected := p.job.Resume && cur == nil
+	// Creating a missing folder overwrites nothing. If the user removed it, what
+	// has to come back inside is a conflict already.
+	expected := cur == nil
 	if c := changes[k]; c != nil && !expected {
 		if expected, err = p.job.Store.Same(cur, c.After); err != nil {
 			return err
@@ -582,9 +589,6 @@ func (p *Plan) prepare(i int, stage string) error {
 	if err != nil {
 		return fmt.Errorf("cannot write to %s: %w", r.Path, err)
 	}
-	// The path is safe here: r was opened without following links and the
-	// staging folder was created just now.
-	dir := filepath.Join(r.Path, stage)
 	var files []string
 	for n, o := range todo {
 		o.stage = strconv.Itoa(n)
@@ -601,7 +605,7 @@ func (p *Plan) prepare(i int, stage string) error {
 			if err != nil {
 				return err
 			}
-			_, err = clone.File(src, filepath.Join(dir, o.stage))
+			_, err = clone.File(src, fd, o.stage)
 			src.Close()
 			if err != nil {
 				return fmt.Errorf("cannot restore %s: %w", p.full(o.key()), err)

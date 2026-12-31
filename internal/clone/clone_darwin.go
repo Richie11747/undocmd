@@ -6,19 +6,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func reflink(src *os.File, dst string) (bool, error) {
-	if err := unix.Fclonefileat(int(src.Fd()), unix.AT_FDCWD, dst, 0); err != nil {
+func reflink(src *os.File, dir int, name string) (bool, error) {
+	if err := unix.Fclonefileat(int(src.Fd()), dir, name, 0); err != nil {
 		if unsupported(err) {
 			return false, nil
 		}
 		return false, &os.PathError{Op: "clonefile", Path: src.Name(), Err: err}
 	}
 	// A clone inherits the mode and flags of the original.
-	if err := unix.Chmod(dst, 0o600); err != nil {
-		if ferr := unix.Chflags(dst, 0); ferr != nil {
+	mode := func() error { return unix.Fchmodat(dir, name, 0o600, unix.AT_SYMLINK_NOFOLLOW) }
+	if err := mode(); err != nil {
+		if dir != Cwd {
+			return false, err // saved objects have no flags to begin with
+		}
+		if ferr := unix.Chflags(name, 0); ferr != nil {
 			return false, ferr
 		}
-		if err := unix.Chmod(dst, 0o600); err != nil {
+		if err := mode(); err != nil {
 			return false, err
 		}
 	}

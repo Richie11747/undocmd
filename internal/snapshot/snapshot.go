@@ -155,7 +155,7 @@ func Capture(w *store.Writer, r *fsx.Root, e *store.Entry, exact bool) (cow bool
 			f.Close()
 			return false, err
 		}
-		cow, err := clone.File(f, file)
+		cow, err := clone.File(f, clone.Cwd, file)
 		var now fsx.Stat
 		if err == nil {
 			now, err = fsx.FStat(f)
