@@ -39,12 +39,15 @@ Usage:
                       snapshot the current folder, then run the command
   undocmd diff [ID] [--stat] [--file PATH]...
                       show what the run added, changed and deleted
-  undocmd undo [ID] [--dry-run] [--file PATH]... [--force]
+  undocmd undo [ID] [--dry-run] [--file PATH]... [--force] [--yes]
                       go back to the state before the run
-  undocmd redo        reverse the last undo
+  undocmd redo [--yes]
+                      reverse the last undo
   undocmd list        show the history
   undocmd gc [--keep N]
                       delete old snapshots
+  undocmd setup claude [--remove]
+                      protect every prompt you give to Claude Code
 
 Without an ID, the last run in the current folder is used.
 Snapshots are stored in ~/.undocmd and never leave this computer.
@@ -78,6 +81,10 @@ func Main(args []string) int {
 		err = redoCmd(rest)
 	case "list":
 		err = listCmd(rest)
+	case "setup":
+		err = setupCmd(rest)
+	case "hook":
+		return hook(rest)
 	case "gc":
 		err = gcCmd(rest)
 	case "help", "-h", "--help":
@@ -191,7 +198,7 @@ func pick(all []*store.Meta, id int, skipUndone bool) (*store.Meta, error) {
 	}
 	undone := false
 	for _, m := range all {
-		if m.Kind == store.KindRun && covers(m, dir) {
+		if m.Kind == store.KindRun && !m.Empty && covers(m, dir) {
 			if !m.Undone || !skipUndone {
 				return m, nil
 			}

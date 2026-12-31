@@ -61,6 +61,8 @@ func diffCmd(args []string) error {
 	switch {
 	case m.Active():
 		state = "still running"
+	case m.Open():
+		state = "not finished; showing everything that differs now"
 	case m.Status != store.StatusDone:
 		state = "interrupted; showing everything that differs now"
 	case m.Undone:

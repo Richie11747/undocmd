@@ -2,15 +2,34 @@
 
 Ctrl+Z for files changed by an AI agent, or by any other command.
 
+**With Claude Code**, set it up once and forget about it:
+
 ```sh
-undocmd run claude     # snapshot the folder, run the command, record the changes
-undocmd diff           # what was added, changed and deleted
-undocmd undo           # back to the state before the run
+undocmd setup claude
 ```
 
-undocmd saves the whole folder before the command starts, so it does not matter
-*how* a file was changed: by an agent's edit tool, `sed`, a script or `rm -rf`.
-Uncommitted work, `.env`, files in `.gitignore` and `.git` itself are included.
+From then on, every prompt that changes something can be taken back on its own:
+
+```console
+$ undocmd list
+ID  WHEN        STATUS  CHANGES                        FOLDER      COMMAND OR PROMPT
+3   2 min ago   done    1 added, 1 changed, 1 deleted  /home/me/x  claude: clean up the old scripts
+2   9 min ago   done    3 added, 3 changed             /home/me/x  claude: add tests for the cart
+1   14 min ago  done    12 changed                     /home/me/x  claude: rename sum to add everywhere
+$ undocmd undo
+```
+
+**With any other command**, put `undocmd run` in front of it:
+
+```sh
+undocmd run ./migrate.sh   # snapshot the folder, run the command, record the changes
+undocmd diff               # what was added, changed and deleted
+undocmd undo               # back to the state before the run
+```
+
+undocmd saves the whole folder first, so it does not matter *how* a file was
+changed: by an agent's edit tool, `sed`, a script or `rm -rf`. Uncommitted work,
+`.env`, files in `.gitignore` and `.git` itself are included.
 
 **No snapshot, no run.** If the snapshot cannot be completed, the command is not
 started.
@@ -48,16 +67,40 @@ repository: `gh attestation verify "$file" --repo Richie11747/undocmd`.
 go install github.com/Richie11747/undocmd/cmd/undocmd@latest
 ```
 
+## Claude Code
+
+Claude Code has its own `/rewind`. It is good at taking back what the edit tools
+did, but [by its own documentation][rewind] it does not track files that only a
+shell command changed, and usually not the edits of subagents. undocmd covers
+both, because it looks at the folder and not at the tools.
+
+- The snapshot is taken right before the first tool that could change something.
+  Questions cost nothing. In a project with 20,000 small files, that took 0.3 to
+  0.7 s once per prompt, and 7 to 20 ms for every other tool call.
+- After the answer, Claude Code shows what changed. To take it back without
+  leaving Claude Code, type `! undocmd undo --yes`.
+- With the next prompt, Claude is told what you took back, so it does not go on
+  as if its changes were still there.
+- If the snapshot fails, the tool is not run and Claude says why.
+- `undocmd setup claude` adds hooks to `~/.claude/settings.json` and leaves the
+  rest of that file alone. `undocmd setup claude --remove` takes them out again.
+
+Not covered: files outside the project folder, and sessions started in your home
+folder, because the snapshots are stored there. Claude Code then shows a warning.
+
+[rewind]: https://code.claude.com/docs/en/checkpointing#limitations
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `undocmd run [--watch PATH]... [--] COMMAND` | Take a snapshot of the current folder, then run the command |
 | `undocmd diff [ID] [--stat] [--file PATH]...` | Show what a run changed; `--stat` leaves out the lines |
-| `undocmd undo [ID] [--dry-run] [--file PATH]... [--force]` | Go back to the state before a run |
-| `undocmd redo` | Reverse the last undo |
+| `undocmd undo [ID] [--dry-run] [--file PATH]... [--force] [--yes]` | Go back to the state before a run; `--yes` does not ask |
+| `undocmd redo [--yes]` | Reverse the last undo |
 | `undocmd list` | Show the history |
 | `undocmd gc [--keep N]` | Delete old snapshots |
+| `undocmd setup claude [--remove]` | Protect every prompt you give to Claude Code |
 
 Without an ID, `diff` and `undo` use the last run in the current folder. Repeated
 `undo` goes further back, one run at a time.
@@ -137,13 +180,15 @@ The optional `~/.undocmd/config.json`:
 ```json
 {
   "keep": 20,
+  "keep_prompts": 50,
   "watch": ["~/notes"],
   "ignore": ["*.iso"]
 }
 ```
 
-`keep` is the number of runs to keep, `watch` adds folders to every run, and
-`ignore` adds patterns for all folders.
+`keep` is the number of runs to keep and `keep_prompts` that of prompts to an
+agent. `watch` adds folders to every run, and `ignore` adds patterns for all
+folders.
 
 ## Development
 

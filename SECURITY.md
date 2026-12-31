@@ -26,5 +26,6 @@ project instead of a public issue.
   project stays in old snapshots until they expire. `undocmd gc --keep 0` deletes
   all runs except those still running. The last undo is kept for `redo`; to
   delete everything, remove `~/.undocmd`.
-- **Command lines.** The history stores the full command, including any password
-  typed as an argument.
+- **Command lines and prompts.** The history stores the full command, including
+  any password typed as an argument. With `undocmd setup claude` it also stores
+  the first 200 characters of each prompt that changed something.

@@ -18,6 +18,13 @@ import (
 const exitUnknown = -1
 
 func command(m *store.Meta) string {
+	if m.Agent != "" {
+		text := "(no text)"
+		if len(m.Args) > 0 {
+			text = show(string(m.Args[0]))
+		}
+		return clip(m.Agent + ": " + text)
+	}
 	parts := make([]string, len(m.Args))
 	for i, a := range m.Args {
 		parts[i] = show(string(a))
@@ -25,7 +32,11 @@ func command(m *store.Meta) string {
 			parts[i] = strconv.Quote(parts[i])
 		}
 	}
-	s := []rune(strings.Join(parts, " "))
+	return clip(strings.Join(parts, " "))
+}
+
+func clip(text string) string {
+	s := []rune(text)
 	if len(s) > 60 {
 		s = append(s[:57], []rune("...")...)
 	}
@@ -60,11 +71,11 @@ func listCmd(args []string) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 8, 2, ' ', 0)
 	n := 0
 	for _, m := range all {
-		if m.Kind != store.KindRun {
+		if m.Kind != store.KindRun || m.Empty {
 			continue
 		}
 		if n++; n == 1 {
-			fmt.Fprintln(w, "ID\tWHEN\tSTATUS\tCHANGES\tFOLDER\tCOMMAND")
+			fmt.Fprintln(w, "ID\tWHEN\tSTATUS\tCHANGES\tFOLDER\tCOMMAND OR PROMPT")
 		}
 		status, changes := "exit "+strconv.Itoa(m.Exit), counts(m)
 		if m.Exit == exitUnknown {
@@ -74,6 +85,11 @@ func listCmd(args []string) error {
 			status, changes = "interrupted", "unknown"
 			if m.Active() {
 				status = "running"
+			}
+		}
+		if m.Agent != "" {
+			if status = "done"; m.Open() {
+				status = "not finished"
 			}
 		}
 		if m.Undone {
@@ -97,15 +113,21 @@ func gcCmd(args []string) error {
 		return err
 	}
 	defer st.Unlock()
-	keep := st.Config.Keep
+	keep, prompts := st.Config.Keep, st.Config.KeepPrompts
 	if v := o.values["--keep"]; len(v) > 0 {
 		if keep, err = strconv.Atoi(v[len(v)-1]); err != nil || keep < 0 {
 			return usageError("--keep needs a number, 0 or more")
 		}
+		prompts = keep
 	}
-	n, err := st.GC(keep)
+	n, err := st.GC(keep, prompts)
 	if err != nil {
 		return err
+	}
+	if keep == 0 {
+		if err := st.ForgetSessions(); err != nil {
+			return err
+		}
 	}
 	size, err := st.Usage()
 	if err != nil {

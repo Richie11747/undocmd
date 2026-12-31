@@ -24,7 +24,7 @@ import (
 // busy refuses to touch folders in which a command is still running.
 func busy(all []*store.Meta, m *store.Meta) error {
 	for _, o := range all {
-		if !o.Active() {
+		if !o.Active() || o.ID == m.Parent {
 			continue
 		}
 		for _, r := range m.Roots {
@@ -42,7 +42,7 @@ func busy(all []*store.Meta, m *store.Meta) error {
 }
 
 func undoCmd(args []string) error {
-	o, err := parse(args, true, []string{"--dry-run", "--force"}, []string{"--file"})
+	o, err := parse(args, true, []string{"--dry-run", "--force", "--yes"}, []string{"--file"})
 	if err != nil {
 		return err
 	}
@@ -104,7 +104,10 @@ func undoCmd(args []string) error {
 		}
 	}
 	fmt.Printf("Undo run %d: %s (%s)\n", m.ID, command(m), when(m.Started))
-	if m.Status != store.StatusDone {
+	if m.Open() {
+		fmt.Println("This prompt is not finished. Stop the agent first if it is still working, because")
+		fmt.Println("everything goes back to the state before the prompt, including your own edits since.")
+	} else if m.Status != store.StatusDone {
 		fmt.Println("undocmd was killed during this run, so it cannot tell your later edits from the")
 		fmt.Println("changes of the command. Everything goes back to the state before the run.")
 		if m.ChildPID == 0 {
@@ -140,7 +143,7 @@ func undoCmd(args []string) error {
 		}
 		return nil
 	}
-	if ok, err := agree(m.Roots, plan, o.bools["--dry-run"], o.bools["--force"], true); !ok {
+	if ok, err := agree(m.Roots, plan, asking{dry: o.bools["--dry-run"], force: o.bools["--force"], canForce: true, yes: o.bools["--yes"]}); !ok {
 		return err
 	}
 	w, err := st.Begin()
@@ -148,7 +151,7 @@ func undoCmd(args []string) error {
 		return err
 	}
 	rec := &store.Meta{Kind: store.KindUndo, Target: m.ID, Status: store.StatusApplying, Partial: len(files) > 0,
-		Roots: m.Roots, Dir: m.Dir, Started: time.Now().UnixNano()}
+		Roots: m.Roots, Dir: m.Dir, Parent: m.Parent, Started: time.Now().UnixNano()}
 	var saved []store.Change
 	if rec.Opened, err = plan.Opens(); err == nil {
 		saved, err = plan.Save(w)
@@ -281,7 +284,8 @@ func merge(st *store.Store, old *store.Meta, now []store.Change) ([]store.Change
 }
 
 func redoCmd(args []string) error {
-	if _, err := parse(args, false, nil, nil); err != nil {
+	o, err := parse(args, false, []string{"--yes"}, nil)
+	if err != nil {
 		return err
 	}
 	st, err := open()
@@ -339,7 +343,7 @@ func redoCmd(args []string) error {
 			}
 		}
 	} else {
-		if ok, err := agree(rec.Roots, plan, false, false, false); !ok {
+		if ok, err := agree(rec.Roots, plan, asking{yes: o.bools["--yes"]}); !ok {
 			return err
 		}
 		if rec.Opened, err = plan.Opens(); err != nil {
@@ -449,8 +453,15 @@ func printNotes(roots []store.Raw, plan *restore.Plan) {
 	}
 }
 
+// asking says how to deal with the question before an undo or redo.
+type asking struct {
+	dry, force, yes bool
+	canForce        bool // the command has a --force
+}
+
 // agree shows the plan and asks for confirmation.
-func agree(roots []store.Raw, plan *restore.Plan, dry, force, canForce bool) (bool, error) {
+func agree(roots []store.Raw, plan *restore.Plan, how asking) (bool, error) {
+	dry := how.dry
 	const most = 40
 	shown, times := 0, 0
 	for _, o := range plan.Ops {
@@ -489,10 +500,10 @@ func agree(roots []store.Raw, plan *restore.Plan, dry, force, canForce bool) (bo
 		fmt.Println("Nothing was changed.")
 		return false, errSilent
 	}
-	if len(plan.Conflicts) > 0 && !force {
+	if len(plan.Conflicts) > 0 && !how.force {
 		fmt.Printf("Nothing was changed, because %s changed in the meantime.\n",
 			plural(len(plan.Conflicts), "path", "paths"))
-		if canForce {
+		if how.canForce {
 			fmt.Println("Use --file PATH to undo only some files, or --force to overwrite your edits")
 			fmt.Println("(they are saved first, so redo brings them back).")
 		} else {
@@ -502,6 +513,9 @@ func agree(roots []store.Raw, plan *restore.Plan, dry, force, canForce bool) (bo
 	}
 	if err := plan.Relock(); err != nil {
 		return false, err
+	}
+	if how.yes {
+		return true, nil
 	}
 	fmt.Print("Continue? [y/N] ")
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')

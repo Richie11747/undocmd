@@ -105,7 +105,11 @@ type Meta struct {
 	Ignore     [][]string `json:"ignore,omitempty"`
 	Args       []Raw      `json:"args,omitempty"`
 	Dir        Raw        `json:"dir,omitempty"`
-	Opened     []Entry    `json:"opened,omitempty"` // undo: folders made writable for a moment
+	Agent      string     `json:"agent,omitempty"`   // set when an agent's hook recorded this; Args is the prompt
+	Session    string     `json:"session,omitempty"` // agent: its session
+	Parent     int        `json:"parent,omitempty"`  // agent: the "undocmd run" around it
+	Empty      bool       `json:"empty,omitempty"`   // agent: nothing changed, kept only so the next snapshot is fast
+	Opened     []Entry    `json:"opened,omitempty"`  // undo: folders made writable for a moment
 	Started    int64      `json:"started"`
 	Ended      int64      `json:"ended,omitempty"`
 	Exit       int        `json:"exit"`
@@ -118,6 +122,10 @@ type Meta struct {
 	Modified   int        `json:"modified,omitempty"`
 	Deleted    int        `json:"deleted,omitempty"`
 }
+
+// Open reports whether an agent may still be working on this prompt. There is
+// no way to know for sure: a crashed agent never says that it stopped.
+func (m *Meta) Open() bool { return m.Agent != "" && m.Status == StatusRunning }
 
 // Active reports whether the command or its undocmd is still running.
 func (m *Meta) Active() bool {

@@ -3,10 +3,12 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +20,9 @@ import (
 	"github.com/Richie11747/undocmd/internal/snapshot"
 	"github.com/Richie11747/undocmd/internal/store"
 )
+
+// parentEnv tells hooks of an agent that it was started by "undocmd run".
+const parentEnv = "UNDOCMD_RUN"
 
 func run(args []string) int {
 	var watch []string
@@ -70,6 +75,7 @@ loop:
 	}
 	fault.At("ready")
 
+	os.Setenv(parentEnv, strconv.Itoa(m.ID))
 	code, release, err := runner.Run(file, args, func(pid int) {
 		if err := st.SaveChild(m, pid); err != nil {
 			warn("cannot update the record of this run: %v", err)
@@ -83,6 +89,8 @@ loop:
 	if err := finish(st, m, before, code); err != nil {
 		warn("cannot record what changed: %v", err)
 		warn("undo still works, but cannot tell later edits from this run: undocmd undo %d", m.ID)
+	} else if m.Added+m.Modified+m.Deleted > 0 {
+		warn("%s. To go back: undocmd undo %d", counts(m), m.ID)
 	}
 	return code
 }
@@ -107,27 +115,38 @@ func protect(watch, args []string) (*store.Store, *store.Meta, []store.Entry, er
 		return nil, nil, nil, err
 	}
 	defer st.Unlock()
-	if _, err := st.GC(math.MaxInt); err != nil { // remains of a killed undocmd
-		return nil, nil, nil, err
-	}
-	m := &store.Meta{Kind: store.KindRun, Status: store.StatusRunning, Dir: store.Raw(cwd),
-		PID: os.Getpid(), PIDStart: store.ProcStart(os.Getpid())}
+	m := &store.Meta{Dir: store.Raw(cwd), PID: os.Getpid(), PIDStart: store.ProcStart(os.Getpid())}
 	for _, a := range args {
 		m.Args = append(m.Args, store.Raw(a))
 	}
-	fs, done, err := watched(st, m, cwd, home, watch)
+	res, err := capture(st, m, home, watch)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	report(m, res)
+	return st, m, res.Entries, nil
+}
+
+// capture takes the snapshot of a new run in m.Dir and records it. The lock
+// must be held.
+func capture(st *store.Store, m *store.Meta, home string, watch []string) (*snapshot.Result, error) {
+	m.Kind, m.Status = store.KindRun, store.StatusRunning
+	if _, err := st.GC(math.MaxInt, math.MaxInt); err != nil { // remains of a killed undocmd
+		return nil, err
+	}
+	fs, done, err := watched(st, m, string(m.Dir), home, watch)
+	if err != nil {
+		return nil, err
 	}
 	defer done()
 
 	prev, err := previous(st, m)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	w, err := st.Begin()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	prog := &snapshot.Progress{}
 	quiet := progress(prog)
@@ -139,13 +158,12 @@ func protect(watch, args []string) (*store.Store, *store.Meta, []store.Entry, er
 	}
 	if err != nil {
 		w.Abort()
-		return nil, nil, nil, err
+		return nil, err
 	}
-	if _, err := st.GC(st.Config.Keep); err != nil {
+	if _, err := st.GC(st.Config.Keep, st.Config.KeepPrompts); err != nil {
 		warn("cannot delete old snapshots: %v", err)
 	}
-	report(m, res)
-	return st, m, res.Entries, nil
+	return res, nil
 }
 
 // progress shows on a terminal how far a slow snapshot is. The returned
@@ -181,6 +199,15 @@ func progress(p *snapshot.Progress) (stop func()) {
 	}
 }
 
+// errStorage means that a folder cannot be watched, because of where undocmd
+// keeps its snapshots.
+var errStorage = errors.New("the storage of undocmd is in the way")
+
+type storageError string
+
+func (e storageError) Error() string        { return string(e) }
+func (e storageError) Is(target error) bool { return target == errStorage }
+
 func outside(home, root string) error {
 	// Compare the folders themselves, not their names: on some disks "Work"
 	// and "work" are the same folder.
@@ -193,15 +220,15 @@ func outside(home, root string) error {
 	}
 	for dir := home; ; dir = filepath.Dir(dir) {
 		if hi, err := os.Stat(dir); err == nil && os.SameFile(hi, ri) {
-			return fmt.Errorf("cannot watch %s, because the snapshots are stored inside it (%s); run undocmd in a project folder",
-				show(root), show(home))
+			return storageError(fmt.Sprintf("cannot watch %s, because the snapshots are stored inside it (%s); use undocmd in a project folder",
+				show(root), show(home)))
 		}
 		if dir == filepath.Dir(dir) {
 			break
 		}
 	}
 	if _, in := fsx.Within(home, root); in {
-		return fmt.Errorf("cannot watch %s, because undocmd stores its snapshots there", show(root))
+		return storageError(fmt.Sprintf("cannot watch %s, because undocmd stores its snapshots there", show(root)))
 	}
 	return nil
 }
@@ -366,13 +393,11 @@ func finish(st *store.Store, m *store.Meta, before []store.Entry, code int) erro
 		return err
 	}
 	count(m, changes)
+	m.Empty = m.Agent != "" && len(changes) == 0
 	m.Status, m.Exit, m.Ended = store.StatusDone, code, time.Now().UnixNano()
 	if err := st.Finish(m, changes); err != nil {
 		m.Status = store.StatusRunning
 		return err
-	}
-	if len(changes) > 0 {
-		warn("%s. To go back: undocmd undo %d", counts(m), m.ID)
 	}
 	return nil
 }

@@ -3,12 +3,13 @@
 // Package store keeps snapshots and their history in ~/.undocmd.
 //
 //	config.json          settings
+//	sessions/<id>        what an agent session was asked and told
 //	lock                 held while snapshots are taken, applied or removed
 //	seq                  last used ID
 //	runs/<id>/meta.json  what was run, when, and how it ended
 //	runs/<id>/child      process of the command
-//	runs/<id>/before     state before the command (JSON lines)
-//	runs/<id>/changes    what the command changed (JSON lines)
+//	runs/<id>/before     state before the command (JSON lines, compressed)
+//	runs/<id>/changes    what the command changed (JSON lines, compressed)
 //	runs/<id>/refs       objects the record needs
 //	objects/<id>/<n>     immutable file contents, first saved by record <id>
 //
@@ -18,6 +19,7 @@ package store
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -30,6 +32,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -37,16 +40,21 @@ import (
 	"github.com/Richie11747/undocmd/internal/gitindex"
 )
 
-// DefaultKeep is how many runs are kept unless configured otherwise.
-const DefaultKeep = 20
+// How many runs, and how many prompts to an agent, are kept unless configured
+// otherwise.
+const (
+	DefaultKeep        = 20
+	DefaultKeepPrompts = 50
+)
 
 const tmpPrefix = ".tmp-"
 
 // Config is ~/.undocmd/config.json.
 type Config struct {
-	Keep   int      `json:"keep"`
-	Watch  []string `json:"watch"`
-	Ignore []string `json:"ignore"`
+	Keep        int      `json:"keep"`
+	KeepPrompts int      `json:"keep_prompts"`
+	Watch       []string `json:"watch"`
+	Ignore      []string `json:"ignore"`
 }
 
 // Store is the snapshot storage.
@@ -94,7 +102,7 @@ func Open() (*Store, error) {
 			}
 		}
 	}
-	s.Config.Keep = DefaultKeep
+	s.Config.Keep, s.Config.KeepPrompts = DefaultKeep, DefaultKeepPrompts
 	b, err := os.ReadFile(s.path("config.json"))
 	if err == nil {
 		dec := json.NewDecoder(bytes.NewReader(b))
@@ -102,8 +110,8 @@ func Open() (*Store, error) {
 		if err := dec.Decode(&s.Config); err != nil {
 			return nil, fmt.Errorf("%s: %w", s.path("config.json"), err)
 		}
-		if s.Config.Keep < 1 {
-			return nil, fmt.Errorf("%s: keep must be at least 1", s.path("config.json"))
+		if s.Config.Keep < 1 || s.Config.KeepPrompts < 1 {
+			return nil, fmt.Errorf("%s: keep and keep_prompts must be at least 1", s.path("config.json"))
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -176,13 +184,14 @@ func writeFile(name string, write func(io.Writer) error) error {
 
 func writeLines[T any](name string, items []T) error {
 	return writeFile(name, func(w io.Writer) error {
-		enc := json.NewEncoder(w)
+		z, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		enc := json.NewEncoder(z)
 		for i := range items {
 			if err := enc.Encode(&items[i]); err != nil {
 				return err
 			}
 		}
-		return nil
+		return z.Close()
 	})
 }
 
@@ -192,7 +201,15 @@ func readLines[T any](name string) ([]T, error) {
 		return nil, err
 	}
 	defer f.Close()
-	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<16))
+	in := bufio.NewReaderSize(f, 1<<16)
+	dec := json.NewDecoder(in)
+	if magic, _ := in.Peek(2); string(magic) == "\x1f\x8b" { // else written before v0.1.0-rc.5
+		z, err := gzip.NewReader(in)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		dec = json.NewDecoder(bufio.NewReaderSize(z, 1<<16))
+	}
 	var out []T
 	for {
 		var v T
@@ -393,28 +410,45 @@ func (s *Store) Remove(id int) error {
 	return os.RemoveAll(trash)
 }
 
-// GC keeps the newest keep runs, everything still running, and the newest
-// undo so that redo keeps working. The lock must be held.
-func (s *Store) GC(keep int) (removed int, err error) {
+// GC keeps the newest keep runs and prompts, everything still running, and the
+// newest undo so that redo keeps working. The lock must be held.
+func (s *Store) GC(keep, prompts int) (removed int, err error) {
 	all, err := s.List()
 	if err != nil {
 		return 0, err
 	}
 	kept := map[int]bool{}
-	runs, undos := 0, 0
+	runs, asked, undos := 0, 0, 0
 	var drop []int
+	newer := map[Raw]bool{} // folders with a newer snapshot
 	for _, m := range all {
 		if m.Kind != KindRun {
 			continue
 		}
-		runs++
-		if runs <= keep || m.Active() {
+		n, most := &runs, keep
+		if m.Agent != "" {
+			n, most = &asked, prompts
+		}
+		if m.Empty {
+			// Only of use for as long as it is the newest snapshot.
+			if most > 0 && !newer[m.Roots[0]] {
+				kept[m.ID] = true
+			} else {
+				drop = append(drop, m.ID)
+			}
+			newer[m.Roots[0]] = true
+			continue
+		}
+		newer[m.Roots[0]] = true
+		*n++
+		recent := m.Open() && time.Since(time.Unix(0, m.Started)) < 24*time.Hour
+		if *n <= most || m.Active() || (recent && most > 0) {
 			kept[m.ID] = true
 		} else {
 			drop = append(drop, m.ID)
+			removed++
 		}
 	}
-	removed = len(drop)
 	for _, m := range all {
 		if m.Kind != KindUndo {
 			continue
@@ -606,4 +640,49 @@ func (s *Store) Same(a, b *Entry) (bool, error) {
 	}
 	hb, err := s.Hash(b)
 	return err == nil && ha != "" && ha == hb, err
+}
+
+// Session is what is remembered about a session of an agent.
+type Session struct {
+	Prompt Raw         `json:"prompt,omitempty"`
+	Told   map[int]int `json:"told,omitempty"`   // undos the agent knows about, and the run each one reverted
+	Warned bool        `json:"warned,omitempty"` // this folder cannot be protected, and the user knows
+}
+
+func (s *Store) sessionFile(id string) string {
+	h := sha256.Sum256([]byte(id))
+	return s.path("sessions", hex.EncodeToString(h[:12]))
+}
+
+// LoadSession returns an empty session if nothing is known about it.
+func (s *Store) LoadSession(id string) *Session {
+	out := &Session{}
+	if b, err := os.ReadFile(s.sessionFile(id)); err != nil || json.Unmarshal(b, out) != nil {
+		out = &Session{}
+	}
+	if out.Told == nil {
+		out.Told = map[int]int{}
+	}
+	return out
+}
+
+// ForgetSessions deletes everything known about sessions, such as prompts.
+func (s *Store) ForgetSessions() error { return os.RemoveAll(s.path("sessions")) }
+
+// SaveSession stores a session and forgets those not used for a month.
+func (s *Store) SaveSession(id string, v *Session) error {
+	dir := s.path("sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	old, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range old {
+		if i, err := e.Info(); err == nil && time.Since(i.ModTime()) > 30*24*time.Hour {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+	return writeFile(s.sessionFile(id), func(w io.Writer) error { return json.NewEncoder(w).Encode(v) })
 }
