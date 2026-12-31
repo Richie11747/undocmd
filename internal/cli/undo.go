@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"golang.org/x/term"
 
 	"github.com/Richie11747/undocmd/internal/fsx"
 	"github.com/Richie11747/undocmd/internal/restore"
@@ -401,6 +402,9 @@ func agree(roots []store.Raw, plan *restore.Plan, dry, force, canForce bool) (bo
 	}
 	fmt.Print("Continue? [y/N] ")
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Println()
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}

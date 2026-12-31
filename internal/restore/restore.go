@@ -192,7 +192,10 @@ func (p *Plan) consider(c *store.Change) error {
 		return err
 	}
 	if p.job.Resume {
-		if cur == nil || (cur.Kind == fsx.Dir && c.Before != nil && c.Before.Kind == fsx.Dir) {
+		// A killed undo or redo leaves paths missing, and folders it created
+		// without their final mode.
+		isDir := func(e *store.Entry) bool { return e != nil && e.Kind == fsx.Dir }
+		if cur == nil || (isDir(cur) && (isDir(c.Before) || isDir(c.After))) {
 			return nil
 		}
 	}

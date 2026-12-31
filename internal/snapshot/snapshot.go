@@ -369,8 +369,8 @@ func Compare(st *store.Store, before []store.Entry, started int64, folders []*Fo
 			}
 			continue
 		}
-		if b.Kind == fsx.File && a.Kind == fsx.File {
-			if inodeOf(a) == inodeOf(b) && a.Mode == b.Mode && b.Ctime < started-int64(racy) {
+		if a.Kind == fsx.File {
+			if b.Kind == fsx.File && inodeOf(a) == inodeOf(b) && a.Mode == b.Mode && b.Ctime < started-int64(racy) {
 				continue
 			}
 			if err := addHash(folders[b.Root], a); err != nil {

@@ -73,6 +73,7 @@ undocmd cannot undo:
 
 - anything outside the watched folders, databases on a server, network requests
 - sockets, pipes, devices and other disks mounted inside the folder
+- the timestamp of a folder in which nothing else changed
 - file owners, ACLs, extended attributes and hard links between your files
 
 Also good to know:
