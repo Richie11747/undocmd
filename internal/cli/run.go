@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/Richie11747/undocmd/internal/fault"
 	"github.com/Richie11747/undocmd/internal/fsx"
 	"github.com/Richie11747/undocmd/internal/runner"
@@ -123,7 +125,10 @@ func protect(watch, args []string) (*store.Store, *store.Meta, []store.Entry, er
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	res, err := snapshot.Take(st, w, fs, prev)
+	prog := &snapshot.Progress{}
+	quiet := progress(prog)
+	res, err := snapshot.Take(st, w, fs, prev, prog)
+	quiet()
 	if err == nil {
 		m.Started, m.Files = res.Started, res.Files
 		err = w.Commit(m, res.Entries, nil)
@@ -137,6 +142,39 @@ func protect(watch, args []string) (*store.Store, *store.Meta, []store.Entry, er
 	}
 	report(m, res)
 	return st, m, res.Entries, nil
+}
+
+// progress shows on a terminal how far a slow snapshot is. The returned
+// function erases that line and must be called before anything else is printed.
+func progress(p *snapshot.Progress) (stop func()) {
+	if !term.IsTerminal(int(os.Stderr.Fd())) || os.Getenv("TERM") == "dumb" {
+		return func() {}
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		wait, shown := time.Second, false
+		for {
+			select {
+			case <-quit:
+				if shown {
+					fmt.Fprint(os.Stderr, "\r\x1b[K")
+				}
+				return
+			case <-time.After(wait):
+			}
+			wait, shown = 200*time.Millisecond, true
+			if total := p.Total.Load(); total == 0 {
+				fmt.Fprint(os.Stderr, "\r\x1b[Kundocmd: looking for files...")
+			} else {
+				fmt.Fprintf(os.Stderr, "\r\x1b[Kundocmd: saved %d of %d files", p.Done.Load(), total)
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+	}
 }
 
 func outside(home, root string) error {

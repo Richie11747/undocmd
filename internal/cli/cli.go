@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 
@@ -18,7 +19,18 @@ import (
 )
 
 // Version is set when a release is built.
-var Version = "dev"
+var Version = ""
+
+// version falls back to what "go install" recorded in the binary.
+func version() string {
+	if Version != "" {
+		return Version
+	}
+	if b, ok := debug.ReadBuildInfo(); ok && b.Main.Version != "" && b.Main.Version != "(devel)" {
+		return b.Main.Version
+	}
+	return "dev"
+}
 
 const usage = `undocmd is Ctrl+Z for files changed by a command or an AI agent.
 
@@ -71,7 +83,7 @@ func Main(args []string) int {
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	case "version", "--version":
-		fmt.Println("undocmd", Version)
+		fmt.Println("undocmd", version())
 	default:
 		err = usageError(fmt.Sprintf("unknown command %q; see undocmd help", cmd))
 	}

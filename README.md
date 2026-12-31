@@ -19,8 +19,30 @@ Everything stays on your computer. There is no account, server or telemetry.
 
 ## Install
 
-undocmd runs on macOS and Linux. On Windows, use it inside WSL. It is a single
-binary; building it needs Go 1.26 or newer:
+undocmd runs on macOS and Linux. On Windows, use it inside WSL.
+
+**Homebrew**
+
+```sh
+brew install Richie11747/tap/undocmd
+```
+
+**Binary.** Pick your system, `linux` or `darwin` (macOS), and your processor,
+`amd64` or `arm64`:
+
+```sh
+file=undocmd_linux_amd64.tar.gz
+base=https://github.com/Richie11747/undocmd/releases/download/VERSION
+curl -fLO "$base/$file" -O "$base/checksums.txt"
+grep " $file\$" checksums.txt | shasum -a 256 -c
+tar -xzf "$file" undocmd && sudo mv undocmd /usr/local/bin/
+```
+
+The [releases page](https://github.com/Richie11747/undocmd/releases) lists the
+versions. With the GitHub CLI you can also check that a file was built from this
+repository: `gh attestation verify "$file" --repo Richie11747/undocmd`.
+
+**Go 1.26 or newer**
 
 ```sh
 go install github.com/Richie11747/undocmd/cmd/undocmd@latest
@@ -94,13 +116,13 @@ use copy-on-write, so they take almost no extra space. Elsewhere, for example on
 ext4, files are copied. Files that did not change since the previous snapshot of
 the same folder are stored only once.
 
-The first snapshot of a folder takes the longest. Measured once on GitHub's
-standard runners with 4 kB files:
+The first snapshot of a folder takes the longest. Measured several times on
+GitHub's standard runners, whose speed varies, with 4 kB files:
 
 | Files | Linux (ext4), first / next | macOS (APFS), first / next |
 |---:|---:|---:|
-| 10,000 | 0.4 s / under 0.1 s | 1.8 s / 0.1 s |
-| 100,000 | 3.9 s / 0.4 s | 41 s / 6 s |
+| 10,000 | 0.4-0.9 s / 0.1 s | 2-3 s / 0.1 s |
+| 100,000 | 4-9 s / 0.5 s | 17-41 s / 3-7 s |
 
 Snapshots can contain passwords, just like your project does. Folders are
 readable only by you (0700, files 0600). See [SECURITY.md](SECURITY.md).

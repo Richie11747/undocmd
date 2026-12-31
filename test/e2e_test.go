@@ -636,6 +636,69 @@ func TestKilledDuringSnapshot(t *testing.T) {
 	}
 }
 
+// many creates enough files for several workers.
+func many(e *env) {
+	for d := range 20 {
+		for f := range 20 {
+			e.write(fmt.Sprintf("many/%d/%d", d, f), fmt.Sprintf("content %d of %d", f, d))
+		}
+	}
+}
+
+func TestManyFiles(t *testing.T) {
+	e := setup(t)
+	fill(e)
+	many(e)
+	before := tree(t, e.dir, true)
+	e.fault = "snapshot:200"
+	if !e.killed("run", "sh", "-c", "rm -rf ./*") {
+		t.Fatal("was not killed")
+	}
+	e.fault = ""
+	same(t, "the command must not run", before, tree(t, e.dir, true))
+	roundTrip(t, e, `rm -r many/1 many/7; for i in many/*/3; do echo x >> $i; done; mv many/5 moved`)
+	for _, f := range []string{"objects/1", "runs/1"} {
+		if _, err := os.Stat(filepath.Join(e.store, f)); err == nil {
+			t.Errorf("%s was left behind", f)
+		}
+	}
+}
+
+func TestUnreadableAmongMany(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	e := setup(t)
+	many(e)
+	os.Chmod(e.path("many/11/11"), 0)
+	out, code := e.try("run", "sh", "-c", "rm -rf ./*")
+	if code != 125 || !strings.Contains(out, "many/11/11") || !strings.Contains(out, "NOT run") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+	if e.read("many/19/19") != "content 19 of 19" {
+		t.Fatal("the command ran")
+	}
+	for _, d := range []string{"objects", "runs"} {
+		if left, err := os.ReadDir(filepath.Join(e.store, d)); err != nil || len(left) > 0 {
+			t.Errorf("left in %s: %v %v", d, left, err)
+		}
+	}
+}
+
+// Progress is for terminals only; TestTerminal checks that it is shown there.
+func TestNoProgressInAFile(t *testing.T) {
+	e := setup(t)
+	for i := range 10 {
+		e.write(strconv.Itoa(i), "x")
+	}
+	c := e.cmd("run", "true")
+	c.Env = append(c.Env, "UNDOCMD_SLOW=snapshot:150ms")
+	out, err := c.CombinedOutput()
+	if err != nil || strings.Contains(string(out), "\r") || strings.Contains(string(out), "saved") {
+		t.Fatalf("%v\n%q", err, out)
+	}
+}
+
 func TestKilledAfterTheCommand(t *testing.T) {
 	e := setup(t)
 	fill(e)

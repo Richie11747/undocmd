@@ -1,0 +1,106 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: false
+      - name: Build
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "unexpected tag"; exit 1; }
+          mkdir dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${target%/*} arch=${target#*/}
+            dir=$(mktemp -d)
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X github.com/Richie11747/undocmd/internal/cli.Version=$GITHUB_REF_NAME" \
+              -o "$dir/undocmd" ./cmd/undocmd
+            cp LICENSE README.md "$dir/"
+            tar -C "$dir" --owner=0 --group=0 --numeric-owner --mtime="$(git log -1 --format=%cI)" \
+              -czf "dist/undocmd_${os}_${arch}.tar.gz" undocmd LICENSE README.md
+          done
+          cd dist && sha256sum *.tar.gz > checksums.txt && cat checksums.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pre=
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then pre=--prerelease; fi
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes $pre
+
+  # Install the published files the way a user would.
+  verify:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Download, check and use
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eux
+          cd "$RUNNER_TEMP"
+          os=$(uname -s | tr A-Z a-z)
+          case $(uname -m) in x86_64) arch=amd64 ;; *) arch=arm64 ;; esac
+          file=undocmd_${os}_${arch}.tar.gz
+          base=https://github.com/$GH_REPO/releases/download/$GITHUB_REF_NAME
+          curl -fsSLO "$base/$file" -O "$base/checksums.txt"
+          grep " $file\$" checksums.txt | shasum -a 256 -c
+          gh attestation verify "$file" --repo "$GH_REPO"
+          mkdir bin project && tar -xzf "$file" -C bin
+          PATH=$PWD/bin:$PATH
+          undocmd version | grep -Fx "undocmd $GITHUB_REF_NAME"
+          cd project
+          echo original > a; echo secret > .env
+          undocmd run sh -c 'echo changed > a; rm .env; mkdir new; echo x > new/x'
+          undocmd diff --stat
+          echo y | undocmd undo
+          test "$(cat a) $(cat .env) $(ls -A | xargs)" = "original secret .env a"
+          echo y | undocmd redo
+          test "$(cat a) $(cat new/x)" = "changed x"

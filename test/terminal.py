@@ -131,3 +131,16 @@ for run, want in (("3", "3"), ("2", "2"), ("1", "1")):
     t.expect("Done")
     check("undo of run " + run, t.end(), 0)
     check("content", open("a").read().strip(), want)
+
+# A slow snapshot shows how far it is, and cleans up before the command starts.
+os.mkdir("slow")
+for i in range(20):
+    open("slow/%d" % i, "w").write(str(i))
+os.environ["UNDOCMD_SLOW"] = "snapshot:100ms"
+t = Terminal(undocmd, "run", "/bin/echo", "command output")
+t.expect(r"saved \d+ of \d+ files")
+t.expect(r"\r\x1b\[Kundocmd: run \d+: protected")
+t.expect("command output")
+if "saved" in t.seen:
+    sys.exit("progress after the command started: %r" % t.seen)
+check("progress", t.end(), 0)

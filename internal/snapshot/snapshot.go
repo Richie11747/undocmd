@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -208,8 +209,11 @@ type Result struct {
 	Copied  bool // some contents had to be copied byte by byte
 }
 
+// Progress can be read while Take is working. Total is 0 until it is known.
+type Progress struct{ Done, Total atomic.Int64 }
+
 // Take snapshots all folders. On error nothing usable was saved.
-func Take(st *store.Store, w *store.Writer, folders []*Folder, prev Previous) (*Result, error) {
+func Take(st *store.Store, w *store.Writer, folders []*Folder, prev Previous, prog *Progress) (*Result, error) {
 	res := &Result{Started: time.Now().UnixNano()}
 	known := map[inode]string{}
 	for i := range prev.Entries {
@@ -259,6 +263,13 @@ func Take(st *store.Store, w *store.Writer, folders []*Folder, prev Previous) (*
 		return nil, fmt.Errorf("not enough free space in %s: the snapshot needs about %s, only %s is free",
 			st.Dir, Size(int64(need)), Size(int64(free)))
 	}
+	todo := 0
+	for i := range res.Entries {
+		if e := &res.Entries[i]; e.Kind == fsx.File && e.Object == "" {
+			todo++
+		}
+	}
+	prog.Total.Store(int64(todo))
 	kept := res.Entries[:0]
 	for _, e := range res.Entries {
 		if e.Kind == fsx.File && e.Object == "" {
@@ -275,6 +286,7 @@ func Take(st *store.Store, w *store.Writer, folders []*Folder, prev Previous) (*
 			if !cow && e.Size > 0 {
 				res.Copied = true
 			}
+			prog.Done.Add(1)
 			fault.At("snapshot")
 		}
 		kept = append(kept, e)
