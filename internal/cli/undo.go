@@ -265,7 +265,15 @@ func merge(st *store.Store, old *store.Meta, now []store.Change) ([]store.Change
 		}
 		// A folder may be here only because the killed undo just created it.
 		isDir := func(e *store.Entry) bool { return e != nil && e.Kind == fsx.Dir }
-		if cur == nil || same || (isDir(cur) && (isDir(c.Before) || isDir(c.After))) {
+		// The same goes for a file that it already put back, if only its time was
+		// changed since, or if it is an index that Git refreshed.
+		back, err := st.Same(cur, c.After)
+		if err != nil {
+			return nil, err
+		}
+		staged := st.Staged(cur)
+		if cur == nil || same || back || (isDir(cur) && (isDir(c.Before) || isDir(c.After))) ||
+			(staged != "" && staged == st.Staged(c.After)) {
 			now[i].Before = c.Before
 		}
 	}
@@ -487,6 +495,8 @@ func agree(roots []store.Raw, plan *restore.Plan, dry, force, canForce bool) (bo
 		if canForce {
 			fmt.Println("Use --file PATH to undo only some files, or --force to overwrite your edits")
 			fmt.Println("(they are saved first, so redo brings them back).")
+		} else {
+			fmt.Println("Redo never overwrites your edits. It works again once these files are as undo left them.")
 		}
 		return false, errSilent
 	}

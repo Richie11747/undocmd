@@ -216,8 +216,29 @@ func (p *Plan) consider(c *store.Change) error {
 			return nil
 		}
 	}
+	if p.harmless(cur, c) {
+		if b := c.Before; b != nil && b.Kind == fsx.File && b.Object == "" {
+			// Only its time was reset, so there is nothing to go back to.
+			delete(p.ops, o.key())
+		}
+		return nil
+	}
 	p.conflict(o.key(), describe(cur, c.After))
 	return nil
+}
+
+// harmless reports whether the file was only rewritten by a program that keeps
+// notes in it, not by the user: Git refreshes its index even in "git status",
+// and Finder saves how a folder is displayed.
+func (p *Plan) harmless(cur *store.Entry, c *store.Change) bool {
+	if cur == nil || cur.Kind != fsx.File || cur.Unreadable {
+		return false
+	}
+	if path.Base(string(c.Path)) == ".DS_Store" {
+		return c.After == nil || c.After.Kind == fsx.File
+	}
+	now := snapshot.Staged(p.roots[c.Root], string(c.Path))
+	return now != "" && (now == p.job.Store.Staged(c.After) || now == p.job.Store.Staged(c.Before))
 }
 
 func describe(cur, expected *store.Entry) string {
@@ -514,8 +535,14 @@ func (p *Plan) Save(w *store.Writer) ([]store.Change, error) {
 			if _, err := p.job.Store.Hash(&want); err != nil {
 				return nil, err
 			}
+			p.job.Store.Staged(&want)
 			want.Object = ""
 			c.After = &want
+		}
+		if c.Before != nil {
+			if p.job.Store.Staged(c.Before); o.TimeOnly {
+				c.Before.Staged = c.After.Staged
+			}
 		}
 		out = append(out, c)
 	}

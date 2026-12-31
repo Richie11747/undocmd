@@ -53,7 +53,7 @@ go install github.com/Richie11747/undocmd/cmd/undocmd@latest
 | Command | What it does |
 |---|---|
 | `undocmd run [--watch PATH]... [--] COMMAND` | Take a snapshot of the current folder, then run the command |
-| `undocmd diff [ID] [--stat]` | Show what a run changed; `--stat` leaves out the lines |
+| `undocmd diff [ID] [--stat] [--file PATH]...` | Show what a run changed; `--stat` leaves out the lines |
 | `undocmd undo [ID] [--dry-run] [--file PATH]... [--force]` | Go back to the state before a run |
 | `undocmd redo` | Reverse the last undo |
 | `undocmd list` | Show the history |
@@ -70,8 +70,10 @@ a signal ended it. It returns 125 when undocmd itself failed.
 - It lists what will happen and asks first.
 - If you edited a file **after** the run, undo reports a conflict and changes
   nothing at all. Pick other files with `--file`, or overwrite with `--force`.
+- Commands that only look, such as `git status`, are not a conflict, even though
+  Git rewrites its index.
 - The current state is saved first, so `redo` brings it back, including edits
-  overwritten with `--force`.
+  overwritten with `--force`. Redo itself never overwrites newer edits.
 - Files are prepared in full and then moved into place atomically.
 - It never follows symlinks and never writes outside the watched folders.
 - If undocmd is killed halfway, run the same command again to finish.
@@ -100,6 +102,9 @@ undocmd cannot undo:
 
 Also good to know:
 
+- undocmd cannot tell who changed a file **during** the run. If you edit files
+  while the agent works, undo takes those edits back too. It lists every file
+  first, and `--file` picks only some.
 - A command has your permissions, so it could delete `~/.undocmd` too. **undocmd
   is not a backup.**
 - A program that keeps running in the background after the command ended can

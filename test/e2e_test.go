@@ -106,7 +106,9 @@ func (e *env) cmd(args ...string) *exec.Cmd {
 	c.Env = append(os.Environ(), "HOME="+filepath.Join(e.base, "home"), "UNDOCMD_HOME="+e.store,
 		"PWD="+e.dir, "UNDOCMD_FAULT="+e.fault, "NO_COLOR=1", "GORACE=atexit_sleep_ms=0 halt_on_error=1", "GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_CONFIG_SYSTEM=/dev/null", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
-		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid",
+		// After a commit, Git tidies up in the background and touches .git/objects.
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=maintenance.auto", "GIT_CONFIG_VALUE_0=false")
 	c.Stdin = strings.NewReader(e.stdin)
 	return c
 }
@@ -330,6 +332,165 @@ func TestGitWork(t *testing.T) {
 	git("fsck", "--strict")
 	if e.read(".env") != "KEY=1\n" || e.read("kept.txt") != "committed\nnot committed\n" {
 		t.Fatal("uncommitted work was not restored")
+	}
+}
+
+// TestGitStatusIsNoConflict: Git rewrites its index even when it only looks at
+// the files. That must block neither undo nor redo.
+func TestGitStatusIsNoConflict(t *testing.T) {
+	e := setup(t)
+	git := func(args ...string) {
+		t.Helper()
+		c := e.cmd()
+		c.Path, c.Args = "", append([]string{"git"}, args...)
+		c.Path, c.Err = exec.LookPath("git")
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v\n%s", args, err, out)
+		}
+	}
+	// look is a git status that finds times it has not seen before.
+	look := func() {
+		t.Helper()
+		was := e.read(".git/index")
+		c := time.Now().Add(-time.Duration(1+len(was)%7) * time.Hour)
+		if err := os.Chtimes(e.path("untouched"), c, c); err != nil {
+			t.Fatal(err)
+		}
+		git("status")
+		if e.read(".git/index") == was {
+			t.Fatal("git status did not rewrite the index, so this tests nothing")
+		}
+	}
+	git("init", "-q")
+	e.write("a", "1\n")
+	e.write("untouched", "1\n")
+	git("add", ".")
+	git("commit", "-qm", "1")
+	staged := func() string {
+		t.Helper()
+		c := e.cmd()
+		c.Path, c.Args = "", []string{"git", "ls-files", "--stage"}
+		c.Path, c.Err = exec.LookPath("git")
+		out, err := c.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	first := staged()
+	e.sh("echo 2 >> a; git add a; echo b > b; git add b")
+	second := staged()
+	look()
+	e.ok("undo")
+	if e.read("a") != "1\n" || staged() != first {
+		t.Fatal("undo did not bring the staged files back")
+	}
+	look()
+	e.ok("redo")
+	if e.read("a") != "1\n2\n" || staged() != second {
+		t.Fatal("redo did not bring the staged files back")
+	}
+
+	// Staging something is an edit like any other.
+	e.write("mine", "x")
+	git("add", "mine")
+	out, code := e.try("undo")
+	if code != 1 || !strings.Contains(out, "CONFLICT .git/index") {
+		t.Fatalf("staged work would be lost, code %d:\n%s", code, out)
+	}
+}
+
+// TestKilledUndoThenGitStatus: finishing a killed undo, and going all the way
+// back after it, also works after Git refreshed its index.
+func TestKilledUndoThenGitStatus(t *testing.T) {
+	for n := 1; ; n++ {
+		e := setup(t)
+		git := func(script string) string {
+			t.Helper()
+			c := e.cmd()
+			c.Path, c.Args = "/bin/sh", []string{"sh", "-ec", script}
+			out, err := c.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s: %v\n%s", script, err, out)
+			}
+			return string(out)
+		}
+		git("git init -q; echo 1 > a; echo 1 > z; git add .; git commit -qm 1")
+		first := git("git ls-files --stage; cat a z")
+		e.sh("echo 2 >> a; echo 2 >> z; git add .")
+		second := git("git ls-files --stage; cat a z")
+		e.fault = "apply:" + strconv.Itoa(n)
+		if !e.killed("undo") {
+			if n < 4 {
+				t.Fatal("undo was never killed")
+			}
+			return
+		}
+		e.fault = ""
+		git("touch -t 202001010101 a; git status")
+		git("touch -t 202001010102 a; git status")
+		e.ok("undo")
+		if got := git("git ls-files --stage; cat a z"); got != first {
+			t.Fatalf("step %d: undo gave\n%s\nwant\n%s", n, got, first)
+		}
+		git("touch -t 202001010103 a; git status")
+		e.ok("undo", "1", "--dry-run")
+		git("touch -t 202001010104 z; git status")
+		e.ok("redo")
+		if got := git("git ls-files --stage; cat a z"); got != second {
+			t.Fatalf("step %d: redo gave\n%s\nwant\n%s", n, got, second)
+		}
+	}
+}
+
+// TestKilledUndoThenTouch: redo still knows the content of a file that a killed
+// undo had put back, even if the time of that file changed before the end.
+func TestKilledUndoThenTouch(t *testing.T) {
+	for n := 1; n <= 3; n++ {
+		e := setup(t)
+		for _, f := range []string{"a", "b", "c"} {
+			e.write(f, "old")
+		}
+		e.sh("for f in a b c; do echo new > $f; done")
+		want := tree(t, e.dir, false)
+		e.fault = "apply:" + strconv.Itoa(n)
+		if !e.killed("undo") {
+			t.Fatal("undo was not killed")
+		}
+		e.fault = ""
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(e.path("a"), old, old); err != nil {
+			t.Fatal(err)
+		}
+		e.ok("undo")
+		e.ok("redo")
+		same(t, "after redo", want, tree(t, e.dir, false))
+	}
+}
+
+// TestCommandNotFound: the hint has to help with aliases and pipes.
+func TestCommandNotFound(t *testing.T) {
+	e := setup(t)
+	out, code := e.try("run", "echo hi > x")
+	if code != 127 || !strings.Contains(out, "command not found") || !strings.Contains(out, "sh -c") {
+		t.Fatal(code, out)
+	}
+}
+
+// TestFinderIsNoConflict: macOS keeps rewriting .DS_Store while somebody
+// browses the folder.
+func TestFinderIsNoConflict(t *testing.T) {
+	e := setup(t)
+	e.write("a", "1\n")
+	e.sh("echo 2 >> a; echo view1 > .DS_Store")
+	e.write(".DS_Store", "view2")
+	e.ok("undo")
+	if e.read("a") != "1\n" {
+		t.Fatal("not undone")
+	}
+	e.ok("redo")
+	if e.read(".DS_Store") != "view2" {
+		t.Fatal("redo must bring back the latest one")
 	}
 }
 
@@ -1100,6 +1261,12 @@ func TestDiff(t *testing.T) {
 	}
 	if out := e.ok("diff", "1", "--stat"); strings.Contains(out, "-two") || !strings.Contains(out, "+1 -1") {
 		t.Error(out)
+	}
+	if out := e.ok("diff", "--file", "src"); !strings.Contains(out, "src/main.go") || strings.Contains(out, "M  a.txt") {
+		t.Error(out)
+	}
+	if out, code := e.try("diff", "--file", "nothing"); code != 1 || !strings.Contains(out, "did not change") {
+		t.Error(code, out)
 	}
 	e.write("a.txt", "again")
 	if out := e.ok("diff"); !strings.Contains(out, "edited again after the run") {

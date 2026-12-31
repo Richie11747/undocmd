@@ -37,7 +37,7 @@ const usage = `undocmd is Ctrl+Z for files changed by a command or an AI agent.
 Usage:
   undocmd run [--watch PATH]... [--] COMMAND [ARGS]...
                       snapshot the current folder, then run the command
-  undocmd diff [ID] [--stat]
+  undocmd diff [ID] [--stat] [--file PATH]...
                       show what the run added, changed and deleted
   undocmd undo [ID] [--dry-run] [--file PATH]... [--force]
                       go back to the state before the run

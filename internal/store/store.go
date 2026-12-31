@@ -34,6 +34,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Richie11747/undocmd/internal/fsx"
+	"github.com/Richie11747/undocmd/internal/gitindex"
 )
 
 // DefaultKeep is how many runs are kept unless configured otherwise.
@@ -560,6 +561,24 @@ func (s *Store) Hash(e *Entry) (string, error) {
 		e.Hash = h
 	}
 	return h, err
+}
+
+// Staged returns what e stages if it is an index of Git, reading the saved
+// object when needed. Otherwise it is empty.
+func (s *Store) Staged(e *Entry) string {
+	if e == nil || e.Kind != fsx.File || e.Staged != "" || e.Object == "" || !gitindex.Is(string(e.Path)) {
+		if e == nil {
+			return ""
+		}
+		return e.Staged
+	}
+	f, err := os.Open(s.Object(e.Object))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	e.Staged = gitindex.Digest(f)
+	return e.Staged
 }
 
 // Same reports whether two states are the same apart from timestamps.

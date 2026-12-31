@@ -51,6 +51,7 @@ type Entry struct {
 	Target Raw    `json:"l,omitempty"` // symlink target
 	Object string `json:"o,omitempty"` // saved content
 	Hash   string `json:"h,omitempty"` // sha256 of the content
+	Staged string `json:"g,omitempty"` // for .git/index: see package gitindex
 	// Unreadable marks a folder or file undocmd was not allowed to read.
 	Unreadable bool `json:"u,omitempty"`
 }

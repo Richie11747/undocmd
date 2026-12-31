@@ -53,6 +53,11 @@ loop:
 		return ExitOwn
 	}
 	file, code, err := runner.Find(args[0])
+	if code == runner.ExitNotFound {
+		warn("command not found: %s", show(args[0]))
+		warn("pipes and shell built-ins need a shell: undocmd run sh -c '...'; instead of an alias, use the command behind it")
+		return code
+	}
 	if err != nil {
 		warn("%v", err)
 		return code

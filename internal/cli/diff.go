@@ -22,7 +22,7 @@ import (
 const diffLimit = 2 << 20
 
 func diffCmd(args []string) error {
-	o, err := parse(args, true, []string{"--stat"}, nil)
+	o, err := parse(args, true, []string{"--stat"}, []string{"--file"})
 	if err != nil {
 		return err
 	}
@@ -41,6 +41,10 @@ func diffCmd(args []string) error {
 	}
 	changes, err := changesOf(st, m)
 	if err != nil {
+		return err
+	}
+	none := len(changes) == 0
+	if changes, err = only(changes, m, o.values["--file"]); err != nil {
 		return err
 	}
 	fs, done, err := folders(m)
@@ -63,7 +67,7 @@ func diffCmd(args []string) error {
 		state += "; undone"
 	}
 	fmt.Fprintf(out, "Run %d: %s (%s)\n", m.ID, command(m), state)
-	if len(changes) == 0 {
+	if none {
 		fmt.Fprintln(out, "No changes.")
 	}
 	for i := range changes {

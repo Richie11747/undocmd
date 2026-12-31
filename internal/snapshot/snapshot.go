@@ -17,6 +17,7 @@ import (
 	"github.com/Richie11747/undocmd/internal/clone"
 	"github.com/Richie11747/undocmd/internal/fault"
 	"github.com/Richie11747/undocmd/internal/fsx"
+	"github.com/Richie11747/undocmd/internal/gitindex"
 	"github.com/Richie11747/undocmd/internal/store"
 )
 
@@ -338,6 +339,19 @@ func HashFile(r *fsx.Root, rel string) (string, error) {
 	return store.HashReader(f)
 }
 
+// Staged returns what rel stages if it is an index of Git, or nothing.
+func Staged(r *fsx.Root, rel string) string {
+	if !gitindex.Is(rel) {
+		return ""
+	}
+	f, _, err := r.Open(rel)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	return gitindex.Digest(f)
+}
+
 // Compare finds what changed since a snapshot. folders[i] is nil when that
 // folder does not exist any more. Folder timestamps are not compared, because
 // they change with every file inside.
@@ -416,6 +430,7 @@ func addHash(f *Folder, e *store.Entry) error {
 	switch {
 	case err == nil:
 		e.Hash = h
+		e.Staged = Staged(f.Root, string(e.Path))
 	case errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) || fsx.IsGone(err):
 		// Belongs to somebody else, or vanished just now. It will show up as
 		// a conflict instead of being overwritten.
