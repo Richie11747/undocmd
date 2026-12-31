@@ -97,6 +97,9 @@ func undoCmd(args []string) error {
 	if m.Status != store.StatusDone {
 		fmt.Println("undocmd was killed during this run, so it cannot tell your later edits from the")
 		fmt.Println("changes of the command. Everything goes back to the state before the run.")
+		if m.ChildPID == 0 {
+			fmt.Println("It was killed right when the command started. Make sure that it is not running any more.")
+		}
 	}
 	plan, err := restore.Build(restore.Job{Store: st, Roots: rootsOf(m), Changes: changes, Resume: unfinished != nil,
 		Dirs: func(k store.Key) *store.Entry { return dirs[k] }})

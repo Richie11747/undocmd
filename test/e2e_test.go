@@ -756,6 +756,23 @@ func TestKilledWhileTheCommandRuns(t *testing.T) {
 	same(t, "undo", before, tree(t, e.dir, true))
 }
 
+func TestKilledBeforeTheCommandStarts(t *testing.T) {
+	e := setup(t)
+	e.write("a", "1")
+	e.fault = "ready:1"
+	if !e.killed("run", "sh", "-c", "echo 2 > a") {
+		t.Fatal("was not killed")
+	}
+	e.fault = ""
+	e.write("a", "3")
+	if out := e.ok("undo"); !strings.Contains(out, "right when the command started") {
+		t.Fatal(out)
+	}
+	if e.read("a") != "1" {
+		t.Fatal("not restored")
+	}
+}
+
 // TestKilledDuringUndoAndRedo kills undo and redo after every single step.
 func TestKilledDuringUndoAndRedo(t *testing.T) {
 	for _, interrupted := range []bool{false, true} {

@@ -66,8 +66,7 @@ loop:
 	fault.At("ready")
 
 	code, release, err := runner.Run(file, args, func(pid int) {
-		m.ChildPID, m.ChildStart = pid, store.ProcStart(pid)
-		if err := st.SaveMeta(m); err != nil {
+		if err := st.SaveChild(m, pid); err != nil {
 			warn("cannot update the record of this run: %v", err)
 		}
 	})

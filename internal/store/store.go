@@ -6,6 +6,7 @@
 //	lock                 held while snapshots are taken, applied or removed
 //	seq                  last used ID
 //	runs/<id>/meta.json  what was run, when, and how it ended
+//	runs/<id>/child      process of the command
 //	runs/<id>/before     state before the command (JSON lines)
 //	runs/<id>/changes    what the command changed (JSON lines)
 //	runs/<id>/refs       objects the record needs
@@ -310,6 +311,26 @@ func writeMeta(dir string, m *Meta) error {
 // SaveMeta updates the metadata of an existing record.
 func (s *Store) SaveMeta(m *Meta) error { return writeMeta(s.runDir(m.ID), m) }
 
+// SaveChild records the process of a command that was just started, so that
+// undo knows it is running even if undocmd gets killed. Every moment counts,
+// which is why this does not wait for the disk: a process does not survive a
+// power cut anyway.
+func (s *Store) SaveChild(m *Meta, pid int) error {
+	m.ChildPID, m.ChildStart = pid, ProcStart(pid)
+	return os.WriteFile(filepath.Join(s.runDir(m.ID), "child"), []byte(strconv.Itoa(pid)+" "+m.ChildStart), 0o600)
+}
+
+func (s *Store) loadChild(m *Meta) {
+	b, err := os.ReadFile(filepath.Join(s.runDir(m.ID), "child"))
+	if err != nil {
+		return
+	}
+	if pid, start, ok := strings.Cut(string(b), " "); ok && m.ChildPID == 0 {
+		m.ChildPID, _ = strconv.Atoi(pid)
+		m.ChildStart = start
+	}
+}
+
 // Finish stores what a run changed.
 func (s *Store) Finish(m *Meta, changes []Change) error {
 	if err := writeLines(filepath.Join(s.runDir(m.ID), "changes"), changes); err != nil {
@@ -352,6 +373,9 @@ func (s *Store) List() ([]*Meta, error) {
 		m := &Meta{}
 		if err := json.Unmarshal(b, m); err != nil {
 			return nil, fmt.Errorf("record %s is damaged: %w", d.Name(), err)
+		}
+		if m.Status == StatusRunning {
+			s.loadChild(m)
 		}
 		out = append(out, m)
 	}
