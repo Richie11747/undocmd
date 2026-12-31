@@ -636,7 +636,7 @@ func TestKilledDuringSnapshot(t *testing.T) {
 	}
 }
 
-// many creates enough files for several workers.
+// many creates a few hundred files in many folders.
 func many(e *env) {
 	for d := range 20 {
 		for f := range 20 {
