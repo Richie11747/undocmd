@@ -104,7 +104,7 @@ t.send("\x03")
 check("Ctrl+C on a plain command", t.end(), 130)
 
 # Ctrl+Z hands the terminal back to the shell, fg continues.
-t = Terminal("/bin/bash", "--norc", "--noprofile", "-i")
+t = Terminal("/usr/bin/env", "TERM=dumb", "/bin/bash", "--norc", "--noprofile", "-i")
 t.send("PS1='prompt> '\n")
 t.expect(r"\nprompt> ")
 t.send("'%s' run /bin/sh -c 'echo go; read x; echo got-$x'\n" % undocmd)
@@ -144,3 +144,14 @@ t.expect("command output")
 if "saved" in t.seen:
     sys.exit("progress after the command started: %r" % t.seen)
 check("progress", t.end(), 0)
+
+# File contents never control the terminal, not even without colours.
+del os.environ["UNDOCMD_SLOW"]
+os.environ["NO_COLOR"] = "1"
+t = Terminal(undocmd, "run", "/bin/sh", "-c", "printf 'x\\033]0;title\\007y\\n' > evil")
+check("make a file with escape sequences", t.end(), 0)
+t = Terminal(undocmd, "diff")
+m = t.expect(r"\+x(.*)y")
+if "\x1b" in m.group(1) or "\x07" in m.group(1):
+    sys.exit("diff sent an escape sequence: %r" % m.group(1))
+check("escape sequences in diff", t.end(), 0)

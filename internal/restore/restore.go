@@ -87,6 +87,18 @@ func (p *Plan) Close() error {
 	return first
 }
 
+// Relock puts temporarily changed modes back while the plan waits.
+func (p *Plan) Relock() error {
+	for _, r := range p.roots {
+		if r != nil {
+			if err := r.Relock(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // Build compares the recorded states with the folders as they are now.
 func Build(job Job) (*Plan, error) {
 	p := &Plan{job: job, names: map[store.Key]map[string]bool{}, ops: map[store.Key]*Op{}}
@@ -404,6 +416,66 @@ func (p *Plan) checkAliases() error {
 		st, err := p.roots[o.Root].Lstat(o.Path)
 		if err == nil && !going[[2]uint64{st.Dev, st.Ino}] {
 			p.Blocked = append(p.Blocked, Note{o.Root, o.Path, "a file whose name differs only in case is in the way"})
+		}
+	}
+	return nil
+}
+
+// Opens lists the folders that Apply has to make writable for a moment. It is
+// recorded first, so that Lock can put their modes back after a kill.
+func (p *Plan) Opens() ([]store.Entry, error) {
+	var out []store.Entry
+	seen := map[store.Key]bool{}
+	for _, o := range p.Ops {
+		k := store.Key{Root: o.Root, Path: path.Dir(o.Path)}
+		if seen[k] || p.roots[k.Root] == nil {
+			continue
+		}
+		seen[k] = true
+		st, err := p.roots[k.Root].Lstat(k.Path)
+		if fsx.IsGone(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if st.Kind == fsx.Dir && st.Mode&0o700 != 0o700 {
+			out = append(out, store.Entry{Root: k.Root, Path: store.Raw(k.Path), Kind: st.Kind, Mode: st.Mode})
+		}
+	}
+	return out, nil
+}
+
+// Lock puts back the modes of folders that a killed undo or redo left open.
+func Lock(roots []string, opened []store.Entry) error {
+	open := map[int]*fsx.Root{}
+	defer func() {
+		for _, r := range open {
+			r.Close()
+		}
+	}()
+	for i := len(opened) - 1; i >= 0; i-- {
+		e := &opened[i]
+		r := open[e.Root]
+		if r == nil {
+			var err error
+			if r, err = fsx.OpenRoot(roots[e.Root]); errors.Is(err, os.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			r.Force = true
+			open[e.Root] = r
+		}
+		st, err := r.Lstat(string(e.Path))
+		if fsx.IsGone(err) || (err == nil && (st.Kind != fsx.Dir || st.Mode != e.Mode|0o700)) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := r.Chmod(string(e.Path), e.Mode); err != nil {
+			return err
 		}
 	}
 	return nil

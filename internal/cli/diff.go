@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/term"
+
 	"github.com/Richie11747/undocmd/internal/fsx"
 	"github.com/Richie11747/undocmd/internal/snapshot"
 	"github.com/Richie11747/undocmd/internal/store"
@@ -49,7 +51,8 @@ func diffCmd(args []string) error {
 
 	out := bufio.NewWriter(os.Stdout)
 	defer out.Flush()
-	d := &differ{st: st, fs: fs, roots: m.Roots, out: out, colour: colour(os.Stdout), stat: o.bools["--stat"]}
+	d := &differ{st: st, fs: fs, roots: m.Roots, out: out, colour: colour(os.Stdout),
+		safe: term.IsTerminal(int(os.Stdout.Fd())), stat: o.bools["--stat"]}
 	state := counts(m)
 	switch {
 	case m.Active():
@@ -77,6 +80,7 @@ type differ struct {
 	roots        []store.Raw
 	out          *bufio.Writer
 	colour, stat bool
+	safe         bool // replace control characters
 }
 
 func (d *differ) paint(code, s string) string {
@@ -146,6 +150,9 @@ func (d *differ) change(c *store.Change) error {
 	head := d.paint(code, letter) + "  " + name
 	if lines {
 		hunks, plus, minus := diffLines(split(old), split(now))
+		if plus+minus == 0 && len(old) != len(now) && len(notes) == 0 {
+			notes = append(notes, "only the newline at the end")
+		}
 		if plus+minus > 0 {
 			head += "  " + d.paint("32", fmt.Sprintf("+%d", plus)) + " " + d.paint("31", fmt.Sprintf("-%d", minus))
 		}
@@ -185,11 +192,19 @@ func (d *differ) load(c *store.Change) (old, now []byte, note string, err error)
 			return nil, nil, "gone since the run", nil
 		}
 		in, _, err := f.Open(string(c.Path))
-		if err != nil {
-			return nil, nil, "gone since the run", nil
+		if err == nil {
+			now, err = io.ReadAll(io.LimitReader(in, diffLimit+1))
+			in.Close()
+		} else {
+			note = "gone since the run"
 		}
-		now, err = io.ReadAll(io.LimitReader(in, diffLimit+1))
-		in.Close()
+		// The output may go to a pipe that ends undocmd at any time.
+		if rerr := f.Relock(); rerr != nil {
+			return nil, nil, "", rerr
+		}
+		if note != "" {
+			return nil, nil, note, nil
+		}
 		if err != nil {
 			return nil, nil, "", err
 		}
@@ -233,7 +248,7 @@ type hunkLine struct {
 func (d *differ) print(lines []hunkLine) {
 	for _, l := range lines {
 		text := strings.TrimRight(l.text, "\n")
-		if d.colour {
+		if d.safe {
 			// Keep escape sequences in files from controlling the terminal.
 			text = strings.Map(func(r rune) rune {
 				if (r < 32 && r != '\t') || (r >= 0x7f && r < 0xa0) {

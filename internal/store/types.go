@@ -104,6 +104,7 @@ type Meta struct {
 	Ignore     [][]string `json:"ignore,omitempty"`
 	Args       []Raw      `json:"args,omitempty"`
 	Dir        Raw        `json:"dir,omitempty"`
+	Opened     []Entry    `json:"opened,omitempty"` // undo: folders made writable for a moment
 	Started    int64      `json:"started"`
 	Ended      int64      `json:"ended,omitempty"`
 	Exit       int        `json:"exit"`

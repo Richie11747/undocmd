@@ -93,6 +93,11 @@ func undoCmd(args []string) error {
 			return err
 		}
 	}
+	if unfinished != nil && !o.bools["--dry-run"] {
+		if err := restore.Lock(rootsOf(unfinished), unfinished.Opened); err != nil {
+			return err
+		}
+	}
 	fmt.Printf("Undo run %d: %s (%s)\n", m.ID, command(m), when(m.Started))
 	if m.Status != store.StatusDone {
 		fmt.Println("undocmd was killed during this run, so it cannot tell your later edits from the")
@@ -109,6 +114,13 @@ func undoCmd(args []string) error {
 	defer closePlan(plan)
 	if len(plan.Ops) == 0 && len(plan.Blocked) == 0 {
 		printNotes(m.Roots, plan)
+		if unfinished != nil && !o.bools["--dry-run"] {
+			// Killed after the last step: only the cleanup is left.
+			if err := apply(plan, unfinished.ID); err != nil {
+				return err
+			}
+			return undone(st, m, unfinished)
+		}
 		fmt.Println("Nothing to undo.")
 		if len(files) == 0 && len(changes) == 0 {
 			for _, older := range all {
@@ -132,7 +144,10 @@ func undoCmd(args []string) error {
 	}
 	rec := &store.Meta{Kind: store.KindUndo, Target: m.ID, Status: store.StatusApplying, Partial: len(files) > 0,
 		Roots: m.Roots, Dir: m.Dir, Started: time.Now().UnixNano()}
-	saved, err := plan.Save(w)
+	var saved []store.Change
+	if rec.Opened, err = plan.Opens(); err == nil {
+		saved, err = plan.Save(w)
+	}
 	if err == nil && unfinished != nil {
 		saved, err = merge(st, unfinished, saved)
 	}
@@ -160,6 +175,11 @@ func undoCmd(args []string) error {
 	if err := apply(plan, rec.ID); err != nil {
 		return fmt.Errorf("%w\nThe undo is not complete. Run it again to finish, or go back with: undocmd redo", err)
 	}
+	return undone(st, m, rec)
+}
+
+// undone records that the undo rec of the run m is complete.
+func undone(st *store.Store, m, rec *store.Meta) error {
 	if !rec.Partial {
 		m.Undone = true
 		if err := st.SaveMeta(m); err != nil {
@@ -266,6 +286,11 @@ func redoCmd(args []string) error {
 		return err
 	}
 	fmt.Printf("Redo: reverse the undo of run %d (%s)\n", rec.Target, when(rec.Started))
+	if rec.Status == store.StatusApplying {
+		if err := restore.Lock(rootsOf(rec), rec.Opened); err != nil {
+			return err
+		}
+	}
 	plan, err := restore.Build(restore.Job{Store: st, Roots: rootsOf(rec), Changes: changes,
 		Resume: rec.Status == store.StatusApplying})
 	if err != nil {
@@ -275,8 +300,16 @@ func redoCmd(args []string) error {
 	if len(plan.Ops) == 0 && len(plan.Blocked) == 0 {
 		printNotes(rec.Roots, plan)
 		fmt.Println("The files are already in that state.")
+		if rec.Status == store.StatusApplying {
+			if err := apply(plan, rec.ID); err != nil { // only the cleanup is left
+				return err
+			}
+		}
 	} else {
 		if ok, err := agree(rec.Roots, plan, false, false, false); !ok {
+			return err
+		}
+		if rec.Opened, err = plan.Opens(); err != nil {
 			return err
 		}
 		rec.Status = store.StatusApplying
@@ -431,6 +464,9 @@ func agree(roots []store.Raw, plan *restore.Plan, dry, force, canForce bool) (bo
 			fmt.Println("(they are saved first, so redo brings them back).")
 		}
 		return false, errSilent
+	}
+	if err := plan.Relock(); err != nil {
+		return false, err
 	}
 	fmt.Print("Continue? [y/N] ")
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')

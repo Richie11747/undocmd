@@ -534,6 +534,82 @@ func TestSeveralRunsBackwards(t *testing.T) {
 	same(t, "redo", last, tree(t, e.dir, false))
 }
 
+// A locked folder is opened for a moment to look inside. Nothing that ends
+// undocmd early may leave it open.
+func TestLockedFolderStaysLocked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	e := setup(t)
+	e.write("src/a", "1")
+	e.sh(`echo 2 > src/a; seq 200000 > src/big; chmod 000 src`)
+	locked := func(what string) {
+		t.Helper()
+		if i, err := os.Stat(e.path("src")); err != nil || i.Mode().Perm() != 0 {
+			t.Fatalf("%s left src with mode %v", what, i.Mode())
+		}
+	}
+	c := e.cmd("undo")
+	c.Stdin = nil
+	in, _ := c.StdinPipe()
+	defer in.Close()
+	out, _ := c.StdoutPipe()
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	seen := ""
+	for buf := make([]byte, 4096); !strings.Contains(seen, "Continue?"); {
+		n, err := out.Read(buf)
+		if seen += string(buf[:n]); err != nil {
+			t.Fatalf("%v\n%s", err, seen)
+		}
+	}
+	c.Process.Signal(syscall.SIGINT)
+	c.Wait()
+	locked("Ctrl+C at the question")
+
+	c = e.cmd()
+	c.Path, c.Args = "/bin/sh", []string{"sh", "-c", `"$0" diff | head -1`, binary}
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	locked("diff | head")
+	e.ok("undo")
+	if e.read("src/a") != "1" {
+		t.Fatal("not restored")
+	}
+}
+
+func TestKilledInAReadOnlyFolder(t *testing.T) {
+	e := setup(t)
+	e.write("d/a", "1")
+	e.write("d/b", "1")
+	e.sh(`echo 2 > d/a; echo 2 > d/b`)
+	os.Chmod(e.path("d"), 0o500)
+	mine := tree(t, e.dir, false)
+	for i, args := range []string{"undo", "redo", "undo", "redo"} {
+		e.fault = "apply:1"
+		if !e.killed(args) {
+			t.Fatal("was not killed")
+		}
+		e.fault = ""
+		if i < 2 {
+			e.ok(args)
+			if m, _ := os.Stat(e.path("d")); m.Mode().Perm() != 0o500 {
+				t.Fatalf("%s left d with mode %v", args, m.Mode())
+			}
+			continue
+		}
+		e.ok(map[string]string{"undo": "redo", "redo": "undo"}[args]) // change of mind
+		if args == "undo" {
+			same(t, "redo of half an undo", mine, tree(t, e.dir, false))
+			e.ok("undo")
+		}
+	}
+	e.ok("redo")
+	same(t, "in the end", mine, tree(t, e.dir, false))
+}
+
 func TestCancel(t *testing.T) {
 	e := setup(t)
 	e.write("a", "1")
@@ -1149,49 +1225,120 @@ func TestTerminal(t *testing.T) {
 	t.Logf("%s", out)
 }
 
+// messes returns a generator of random shell scripts.
+func messes(r *rand.Rand) func(n int) string {
+	names := []string{"a", "b", "B", "ž", "d e", ".x"}
+	p := func() string {
+		parts := make([]string, 1+r.Intn(3))
+		for i := range parts {
+			parts[i] = names[r.Intn(len(names))]
+		}
+		return "'./" + strings.Join(parts, "/") + "'"
+	}
+	return func(n int) string {
+		var b strings.Builder
+		for range n {
+			switch r.Intn(9) {
+			case 0, 1:
+				fmt.Fprintf(&b, "echo %d > %s\n", r.Intn(100), p())
+			case 2:
+				fmt.Fprintf(&b, "mkdir -p %s\n", p())
+			case 3:
+				fmt.Fprintf(&b, "rm -rf %s\n", p())
+			case 4:
+				fmt.Fprintf(&b, "mv %s %s\n", p(), p())
+			case 5:
+				fmt.Fprintf(&b, "ln -s %s %s\n", p(), p())
+			case 6:
+				fmt.Fprintf(&b, "[ -L %[2]s ] || chmod %[1]s %[2]s\n", []string{"700", "755", "500", "644"}[r.Intn(3)], p())
+			case 7:
+				fmt.Fprintf(&b, "[ -e %[1]s ] && touch %[1]s\n", p())
+			case 8:
+				fmt.Fprintf(&b, "mkdir -p %[1]s && echo %[2]d > %[1]s/f\n", p(), r.Intn(9))
+			}
+		}
+		return "exec 2>/dev/null\n" + b.String() + "true\n"
+	}
+}
+
+func rounds() int {
+	if n, err := strconv.Atoi(os.Getenv("UNDOCMD_ROUNDS")); err == nil {
+		return n
+	}
+	return 60
+}
+
+// TestRandomKills adds edits of the user and kills undo and redo at a random
+// step. Whatever happens, finishing the undo and then the redo has to lead back
+// to exactly what was there before the undo.
+func TestRandomKills(t *testing.T) {
+	for seed := range rounds() {
+		t.Run(strconv.Itoa(seed), func(t *testing.T) {
+			t.Parallel()
+			r := rand.New(rand.NewSource(int64(seed) + 1e6))
+			e := setup(t)
+			gen := messes(r)
+			sh := func(script string) {
+				c := e.cmd()
+				c.Path, c.Args = "/bin/sh", []string{"sh", "-c", script}
+				if out, err := c.CombinedOutput(); err != nil {
+					t.Fatalf("%v %s", err, out)
+				}
+			}
+			sh(gen(25))
+			before := tree(t, e.dir, false)
+			script, edits := gen(1+r.Intn(20)), ""
+			e.ok("run", "sh", "-c", script)
+			if r.Intn(3) > 0 {
+				edits = gen(1 + r.Intn(4))
+				sh(edits)
+			}
+			mine := tree(t, e.dir, false)
+			what := "\n--- run\n" + script + "--- edits\n" + edits
+			point := func() string {
+				if n := r.Intn(12); n > 0 {
+					return fmt.Sprintf("apply:%d", n)
+				}
+				return "staged:1"
+			}
+			step := func(args ...string) (string, int) {
+				for range r.Intn(3) {
+					e.fault = point()
+					out, code := e.try(args...)
+					e.fault = ""
+					if code != -1 {
+						return out, code
+					}
+				}
+				return e.try(args...)
+			}
+			out, code := step("undo", "--force")
+			if code != 0 {
+				if !strings.Contains(out, "BLOCKED") {
+					t.Fatalf("undo: %d\n%s%s", code, out, what)
+				}
+				same(t, "a refused undo must change nothing"+what, mine, tree(t, e.dir, false))
+				return
+			}
+			if edits == "" {
+				same(t, "undo"+what, before, tree(t, e.dir, false))
+			}
+			if out, code := step("redo"); code != 0 && !strings.Contains(out, "no undo to reverse") {
+				t.Fatalf("redo: %d\n%s%s", code, out, what)
+			}
+			same(t, "redo"+what, mine, tree(t, e.dir, false))
+		})
+	}
+}
+
 // TestRandom makes random messes and checks that undo and redo are exact.
 func TestRandom(t *testing.T) {
-	rounds := 60
-	if n, err := strconv.Atoi(os.Getenv("UNDOCMD_ROUNDS")); err == nil {
-		rounds = n
-	}
-	for seed := range rounds {
+	for seed := range rounds() {
 		t.Run(strconv.Itoa(seed), func(t *testing.T) {
 			t.Parallel()
 			r := rand.New(rand.NewSource(int64(seed)))
 			e := setup(t)
-			names := []string{"a", "b", "B", "ž", "d e", ".x"}
-			p := func() string {
-				parts := make([]string, 1+r.Intn(3))
-				for i := range parts {
-					parts[i] = names[r.Intn(len(names))]
-				}
-				return "'./" + strings.Join(parts, "/") + "'"
-			}
-			gen := func(n int) string {
-				var b strings.Builder
-				for range n {
-					switch r.Intn(9) {
-					case 0, 1:
-						fmt.Fprintf(&b, "echo %d > %s\n", r.Intn(100), p())
-					case 2:
-						fmt.Fprintf(&b, "mkdir -p %s\n", p())
-					case 3:
-						fmt.Fprintf(&b, "rm -rf %s\n", p())
-					case 4:
-						fmt.Fprintf(&b, "mv %s %s\n", p(), p())
-					case 5:
-						fmt.Fprintf(&b, "ln -s %s %s\n", p(), p())
-					case 6:
-						fmt.Fprintf(&b, "[ -L %[2]s ] || chmod %[1]s %[2]s\n", []string{"700", "755", "500", "644"}[r.Intn(3)], p())
-					case 7:
-						fmt.Fprintf(&b, "[ -e %[1]s ] && touch %[1]s\n", p())
-					case 8:
-						fmt.Fprintf(&b, "mkdir -p %[1]s && echo %[2]d > %[1]s/f\n", p(), r.Intn(9))
-					}
-				}
-				return "exec 2>/dev/null\n" + b.String() + "true\n"
-			}
+			gen := messes(r)
 			prep := e.cmd()
 			prep.Path, prep.Args = "/bin/sh", []string{"sh", "-c", gen(25)}
 			if out, err := prep.CombinedOutput(); err != nil {

@@ -103,6 +103,16 @@ func (r *Root) Device() uint64 { return r.device }
 
 // Close puts temporarily changed modes back and releases descriptors.
 func (r *Root) Close() error {
+	err := r.Relock()
+	r.Forget()
+	unix.Close(r.fd)
+	return err
+}
+
+// Relock puts temporarily changed modes back. Call it before anything that may
+// end the process, such as waiting for the user or writing to a pipe. Access is
+// granted again when it is needed.
+func (r *Root) Relock() error {
 	var first error
 	// Reaching a deep folder may open a parent again, hence more than one round.
 	for round := 0; len(r.fixed) > 0 && round < 3; round++ {
@@ -119,8 +129,7 @@ func (r *Root) Close() error {
 			}
 		}
 	}
-	r.Forget()
-	unix.Close(r.fd)
+	r.Forget() // a folder that is locked again has to be opened anew
 	return first
 }
 
