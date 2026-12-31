@@ -93,6 +93,11 @@ func undoCmd(args []string) error {
 			return err
 		}
 	}
+	if unfinished != nil {
+		if changes, err = extras(st, unfinished, changes); err != nil {
+			return err
+		}
+	}
 	if unfinished != nil && !o.bools["--dry-run"] {
 		if err := restore.Lock(rootsOf(unfinished), unfinished.Opened); err != nil {
 			return err
@@ -214,6 +219,26 @@ func covered(st *store.Store, old *store.Meta, all, selected []store.Change) err
 		}
 	}
 	return nil
+}
+
+// extras adds what a killed undo did beyond the changes of the run: folders it
+// had to create again, and files it had to move out of the way.
+func extras(st *store.Store, old *store.Meta, changes []store.Change) ([]store.Change, error) {
+	began, err := st.Changes(old.ID)
+	if err != nil {
+		return nil, err
+	}
+	have := map[store.Key]bool{}
+	for i := range changes {
+		have[changes[i].Key()] = true
+	}
+	out := append([]store.Change{}, changes...)
+	for _, c := range began {
+		if !have[c.Key()] {
+			out = append(out, store.Change{Root: c.Root, Path: c.Path, Before: c.After, After: c.Before})
+		}
+	}
+	return out, nil
 }
 
 // merge combines a killed undo with the one that finishes it, so that redo

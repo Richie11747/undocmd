@@ -610,6 +610,31 @@ func TestKilledInAReadOnlyFolder(t *testing.T) {
 	same(t, "in the end", mine, tree(t, e.dir, false))
 }
 
+func TestKilledWhileRecreatingAFolder(t *testing.T) {
+	for step := 1; step <= 4; step++ {
+		e := setup(t)
+		e.write("d/sub/a", "1")
+		os.Chmod(e.path("d"), 0o750)
+		before := tree(t, e.dir, false)
+		e.sh(`rm -r d/sub`)
+		os.RemoveAll(e.path("d")) // not by the run, so undo has to create it too
+		e.fault = fmt.Sprintf("apply:%d", step)
+		killed := e.killed("undo", "--force")
+		if killed != (step <= 3) {
+			t.Fatalf("step %d: killed %v", step, killed)
+		}
+		e.fault = ""
+		if killed {
+			e.ok("undo")
+		}
+		same(t, "undo", before, tree(t, e.dir, false))
+		e.ok("redo")
+		if _, err := os.Stat(e.path("d")); err == nil {
+			t.Fatal("redo left d")
+		}
+	}
+}
+
 func TestCancel(t *testing.T) {
 	e := setup(t)
 	e.write("a", "1")
