@@ -188,7 +188,9 @@ func merge(st *store.Store, old *store.Meta, now []store.Change) ([]store.Change
 		if err != nil {
 			return nil, err
 		}
-		if cur == nil || same || (cur.Kind == fsx.Dir && c.Before != nil && c.Before.Kind == fsx.Dir) {
+		// A folder may be here only because the killed undo just created it.
+		isDir := func(e *store.Entry) bool { return e != nil && e.Kind == fsx.Dir }
+		if cur == nil || same || (isDir(cur) && (isDir(c.Before) || isDir(c.After))) {
 			now[i].Before = c.Before
 		}
 	}
