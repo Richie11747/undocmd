@@ -6,8 +6,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// noFollowAny is CLONE_NOFOLLOW_ANY. Without it, clonefile follows a dangling
+// symlink at the destination and creates the file wherever it points.
+const noFollowAny = 0x8
+
 func reflink(src *os.File, dir int, name string) (bool, error) {
-	if err := unix.Fclonefileat(int(src.Fd()), dir, name, 0); err != nil {
+	err := unix.Fclonefileat(int(src.Fd()), dir, name, noFollowAny)
+	if err == unix.EINVAL && dir == Cwd {
+		// Older macOS without that flag. Only the private storage is written
+		// this way; a folder of the user gets a plain copy instead.
+		err = unix.Fclonefileat(int(src.Fd()), dir, name, 0)
+	}
+	if err != nil {
 		if unsupported(err) {
 			return false, nil
 		}
