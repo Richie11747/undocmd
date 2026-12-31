@@ -1,0 +1,97 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: linux (${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, btrfs, xfs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Prepare filesystems
+        env:
+          FS: ${{ matrix.fs }}
+        run: |
+          sudo apt-get install -yq btrfs-progs xfsprogs > /dev/null
+          truncate -s 4G "$RUNNER_TEMP/disk.img"
+          "mkfs.$FS" -q "$RUNNER_TEMP/disk.img"
+          sudo mkdir -p /mnt/work /mnt/small
+          sudo mount -o loop "$RUNNER_TEMP/disk.img" /mnt/work
+          sudo mount -t tmpfs -o size=64m tmpfs /mnt/small
+          sudo chown "$USER" /mnt/work /mnt/small
+          findmnt /mnt/work /mnt/small || findmnt | grep /mnt
+          if [ "$FS" != ext4 ]; then echo UNDOCMD_EXPECT_COW=1 >> "$GITHUB_ENV"; fi
+      - run: gofmt -l . | tee /dev/stderr | (! grep .)
+      - run: go vet ./... && go vet -tags undocmdtest ./...
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          TMPDIR: /mnt/work
+          UNDOCMD_SMALLFS: /mnt/small
+          UNDOCMD_RACE: 1
+          UNDOCMD_ROUNDS: 300
+
+  macos:
+    name: macos (apfs)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Prepare a small disk
+        run: |
+          hdiutil create -size 64m -fs APFS -volname undocmdsmall "$RUNNER_TEMP/small.dmg"
+          hdiutil attach -nobrowse "$RUNNER_TEMP/small.dmg"
+          df -h /Volumes/undocmdsmall
+      - run: go vet ./...
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          UNDOCMD_SMALLFS: /Volumes/undocmdsmall
+          UNDOCMD_EXPECT_COW: 1
+          UNDOCMD_RACE: 1
+          UNDOCMD_ROUNDS: 200
+
+  build:
+    name: build everywhere
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            echo "$target"
+            CGO_ENABLED=0 GOOS=${target%/*} GOARCH=${target#*/} go build -trimpath -o /dev/null ./cmd/undocmd
+          done

@@ -1,0 +1,566 @@
+//go:build linux || darwin
+
+// Package store keeps snapshots and their history in ~/.undocmd.
+//
+//	config.json          settings
+//	lock                 held while snapshots are taken, applied or removed
+//	seq                  last used ID
+//	runs/<id>/meta.json  what was run, when, and how it ended
+//	runs/<id>/before     state before the command (JSON lines)
+//	runs/<id>/changes    what the command changed (JSON lines)
+//	runs/<id>/refs       objects the record needs
+//	objects/<id>/<n>     immutable file contents, first saved by record <id>
+//
+// Folders are 0700 and files 0600. Original modes live in the metadata.
+package store
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/Richie11747/undocmd/internal/fsx"
+)
+
+// DefaultKeep is how many runs are kept unless configured otherwise.
+const DefaultKeep = 20
+
+const tmpPrefix = ".tmp-"
+
+// Config is ~/.undocmd/config.json.
+type Config struct {
+	Keep   int      `json:"keep"`
+	Watch  []string `json:"watch"`
+	Ignore []string `json:"ignore"`
+}
+
+// Store is the snapshot storage.
+type Store struct {
+	Dir    string
+	Config Config
+	lock   *os.File
+}
+
+func alive(pid int, start string) bool {
+	return pid > 0 && start != "" && ProcStart(pid) == start
+}
+
+// Location returns the storage folder without creating it.
+func Location() (string, error) {
+	dir := os.Getenv("UNDOCMD_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".undocmd")
+	}
+	return fsx.Resolve(dir)
+}
+
+// Open opens the storage, creating it when needed.
+func Open() (*Store, error) {
+	dir, err := Location()
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{Dir: dir}
+	for _, d := range []string{dir, s.path("runs"), s.path("objects")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, err
+		}
+		st, err := os.Stat(d)
+		if err != nil {
+			return nil, err
+		}
+		if st.Mode().Perm() != 0o700 {
+			if err := os.Chmod(d, 0o700); err != nil {
+				return nil, fmt.Errorf("cannot make %s private: %w", d, err)
+			}
+		}
+	}
+	s.Config.Keep = DefaultKeep
+	b, err := os.ReadFile(s.path("config.json"))
+	if err == nil {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&s.Config); err != nil {
+			return nil, fmt.Errorf("%s: %w", s.path("config.json"), err)
+		}
+		if s.Config.Keep < 1 {
+			return nil, fmt.Errorf("%s: keep must be at least 1", s.path("config.json"))
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) path(parts ...string) string {
+	return filepath.Join(append([]string{s.Dir}, parts...)...)
+}
+
+func (s *Store) runDir(id int) string { return s.path("runs", strconv.Itoa(id)) }
+
+// Lock waits until no other undocmd uses the storage. waiting is called once
+// if it has to wait.
+func (s *Store) Lock(waiting func()) error {
+	f, err := os.OpenFile(s.path("lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	how := unix.LOCK_EX | unix.LOCK_NB
+	for {
+		err = unix.Flock(int(f.Fd()), how)
+		switch err {
+		case nil:
+			s.lock = f
+			return nil
+		case unix.EINTR:
+		case unix.EWOULDBLOCK:
+			waiting()
+			how = unix.LOCK_EX
+		default:
+			f.Close()
+			return fmt.Errorf("cannot lock %s: %w", s.Dir, err)
+		}
+	}
+}
+
+// Unlock releases the lock.
+func (s *Store) Unlock() {
+	if s.lock != nil {
+		s.lock.Close()
+		s.lock = nil
+	}
+}
+
+// writeFile replaces a file in the store atomically.
+func writeFile(name string, write func(io.Writer) error) error {
+	f, err := os.CreateTemp(filepath.Dir(name), tmpPrefix)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	w := bufio.NewWriterSize(f, 1<<16)
+	err = write(w)
+	if err == nil {
+		err = w.Flush()
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), name)
+	}
+	return err
+}
+
+func writeLines[T any](name string, items []T) error {
+	return writeFile(name, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		for i := range items {
+			if err := enc.Encode(&items[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func readLines[T any](name string) ([]T, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<16))
+	var out []T
+	for {
+		var v T
+		if err := dec.Decode(&v); err == io.EOF {
+			return out, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		out = append(out, v)
+	}
+}
+
+// Writer saves the objects of one new record.
+type Writer struct {
+	ID   int
+	s    *Store
+	n    int
+	made bool
+}
+
+// Begin reserves the next ID. The lock must be held.
+func (s *Store) Begin() (*Writer, error) {
+	last := 0
+	if b, err := os.ReadFile(s.path("seq")); err == nil {
+		last, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	}
+	for _, sub := range []string{"runs", "objects"} {
+		names, err := os.ReadDir(s.path(sub))
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range names {
+			if id, err := strconv.Atoi(n.Name()); err == nil && id > last {
+				last = id
+			}
+		}
+	}
+	id := last + 1
+	err := writeFile(s.path("seq"), func(w io.Writer) error {
+		_, err := fmt.Fprintln(w, id)
+		return err
+	})
+	return &Writer{ID: id, s: s}, err
+}
+
+// Next returns the name and location for the next object.
+func (w *Writer) Next() (id, file string, err error) {
+	if !w.made {
+		if err := os.Mkdir(w.s.path("objects", strconv.Itoa(w.ID)), 0o700); err != nil {
+			return "", "", err
+		}
+		w.made = true
+	}
+	w.n++
+	id = fmt.Sprintf("%d/%d", w.ID, w.n)
+	return id, w.s.Object(id), nil
+}
+
+// Abort removes everything the writer saved.
+func (w *Writer) Abort() {
+	os.RemoveAll(w.s.path("objects", strconv.Itoa(w.ID)))
+	os.RemoveAll(w.s.path("runs", tmpPrefix+strconv.Itoa(w.ID)))
+}
+
+// Commit makes the record visible in one step.
+func (w *Writer) Commit(m *Meta, before []Entry, changes []Change) error {
+	tmp := w.s.path("runs", tmpPrefix+strconv.Itoa(w.ID))
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		return err
+	}
+	m.ID = w.ID
+	refs := func(out io.Writer) error {
+		add := func(e *Entry) error {
+			if e == nil || e.Object == "" {
+				return nil
+			}
+			_, err := fmt.Fprintln(out, e.Object)
+			return err
+		}
+		for i := range before {
+			if err := add(&before[i]); err != nil {
+				return err
+			}
+		}
+		for i := range changes {
+			if err := add(changes[i].Before); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := writeFile(filepath.Join(tmp, "refs"), refs); err != nil {
+		return err
+	}
+	if before != nil {
+		if err := writeLines(filepath.Join(tmp, "before"), before); err != nil {
+			return err
+		}
+	}
+	if changes != nil {
+		if err := writeLines(filepath.Join(tmp, "changes"), changes); err != nil {
+			return err
+		}
+	}
+	if err := writeMeta(tmp, m); err != nil {
+		return err
+	}
+	return os.Rename(tmp, w.s.runDir(w.ID))
+}
+
+func writeMeta(dir string, m *Meta) error {
+	return writeFile(filepath.Join(dir, "meta.json"), func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(m)
+	})
+}
+
+// SaveMeta updates the metadata of an existing record.
+func (s *Store) SaveMeta(m *Meta) error { return writeMeta(s.runDir(m.ID), m) }
+
+// Finish stores what a run changed.
+func (s *Store) Finish(m *Meta, changes []Change) error {
+	if err := writeLines(filepath.Join(s.runDir(m.ID), "changes"), changes); err != nil {
+		return err
+	}
+	return s.SaveMeta(m)
+}
+
+// Object returns the location of a saved object.
+func (s *Store) Object(id string) string { return s.path("objects", filepath.FromSlash(id)) }
+
+// Before loads the state before a run.
+func (s *Store) Before(id int) ([]Entry, error) {
+	return readLines[Entry](filepath.Join(s.runDir(id), "before"))
+}
+
+// Changes loads what a finished run, or an undo, changed.
+func (s *Store) Changes(id int) ([]Change, error) {
+	return readLines[Change](filepath.Join(s.runDir(id), "changes"))
+}
+
+// List returns all records, newest first.
+func (s *Store) List() ([]*Meta, error) {
+	dirs, err := os.ReadDir(s.path("runs"))
+	if err != nil {
+		return nil, err
+	}
+	var out []*Meta
+	for _, d := range dirs {
+		if _, err := strconv.Atoi(d.Name()); err != nil {
+			continue
+		}
+		b, err := os.ReadFile(s.path("runs", d.Name(), "meta.json"))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // being removed by another undocmd
+		}
+		if err != nil {
+			return nil, err
+		}
+		m := &Meta{}
+		if err := json.Unmarshal(b, m); err != nil {
+			return nil, fmt.Errorf("record %s is damaged: %w", d.Name(), err)
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	return out, nil
+}
+
+// Remove deletes one record. Its objects go with the next Sweep.
+func (s *Store) Remove(id int) error {
+	trash := s.path("runs", tmpPrefix+"trash-"+strconv.Itoa(id))
+	if err := os.Rename(s.runDir(id), trash); err != nil {
+		return err
+	}
+	return os.RemoveAll(trash)
+}
+
+// GC keeps the newest keep runs, everything still running, and the newest
+// undo so that redo keeps working. The lock must be held.
+func (s *Store) GC(keep int) (removed int, err error) {
+	all, err := s.List()
+	if err != nil {
+		return 0, err
+	}
+	kept := map[int]bool{}
+	runs, undos := 0, 0
+	var drop []int
+	for _, m := range all {
+		if m.Kind != KindRun {
+			continue
+		}
+		runs++
+		if runs <= keep || m.Active() {
+			kept[m.ID] = true
+		} else {
+			drop = append(drop, m.ID)
+		}
+	}
+	removed = len(drop)
+	for _, m := range all {
+		if m.Kind != KindUndo {
+			continue
+		}
+		undos++
+		if undos > 1 && !kept[m.Target] {
+			drop = append(drop, m.ID)
+		}
+	}
+	for _, id := range drop {
+		if err := s.Remove(id); err != nil {
+			return removed, err
+		}
+	}
+	stale, err := s.leftovers()
+	if err != nil || (len(drop) == 0 && !stale) {
+		return removed, err
+	}
+	return removed, s.Sweep()
+}
+
+// leftovers removes unfinished records of a killed undocmd.
+func (s *Store) leftovers() (found bool, err error) {
+	dirs, err := os.ReadDir(s.path("runs"))
+	if err != nil {
+		return false, err
+	}
+	have := map[string]bool{}
+	for _, d := range dirs {
+		have[d.Name()] = true
+		if strings.HasPrefix(d.Name(), tmpPrefix) {
+			found = true
+			if err := os.RemoveAll(s.path("runs", d.Name())); err != nil {
+				return found, err
+			}
+		}
+	}
+	// The snapshot with the highest ID may have been killed while copying.
+	objs, err := os.ReadDir(s.path("objects"))
+	if err != nil {
+		return found, err
+	}
+	for _, d := range objs {
+		id, err := strconv.Atoi(d.Name())
+		if err == nil && !have[d.Name()] && !s.shared(id) {
+			found = true
+		}
+	}
+	return found, nil
+}
+
+// shared reports whether a sweep already looked at the objects of a removed
+// record and kept some for later runs.
+func (s *Store) shared(id int) bool {
+	_, err := os.Stat(s.path("objects", strconv.Itoa(id), "shared"))
+	return err == nil
+}
+
+// Sweep deletes objects that no record needs.
+func (s *Store) Sweep() error {
+	all, err := s.List()
+	if err != nil {
+		return err
+	}
+	used := map[string]bool{}
+	live := map[string]bool{}
+	for _, m := range all {
+		live[strconv.Itoa(m.ID)] = true
+		b, err := os.ReadFile(filepath.Join(s.runDir(m.ID), "refs"))
+		if err != nil {
+			return err
+		}
+		for _, id := range strings.Fields(string(b)) {
+			used[id] = true
+		}
+	}
+	dirs, err := os.ReadDir(s.path("objects"))
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		dir := s.path("objects", d.Name())
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		left := 0
+		for _, f := range files {
+			if used[d.Name()+"/"+f.Name()] {
+				left++
+			} else if err := os.Remove(filepath.Join(dir, f.Name())); err != nil {
+				return err
+			}
+		}
+		if left == 0 {
+			if err := os.Remove(dir); err != nil {
+				return err
+			}
+		} else if !live[d.Name()] {
+			if err := os.WriteFile(filepath.Join(dir, "shared"), nil, 0o600); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Usage returns the apparent size of all saved objects.
+func (s *Store) Usage() (total int64, err error) {
+	err = filepath.WalkDir(s.path("objects"), func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		i, err := d.Info()
+		if err == nil {
+			total += i.Size()
+		}
+		return err
+	})
+	return total, err
+}
+
+// HashReader returns the content hash used in entries.
+func HashReader(r io.Reader) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, r); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Hash returns the content hash of e, reading the saved object when needed.
+func (s *Store) Hash(e *Entry) (string, error) {
+	if e.Hash != "" || e.Object == "" {
+		return e.Hash, nil
+	}
+	f, err := os.Open(s.Object(e.Object))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h, err := HashReader(f)
+	if err == nil {
+		e.Hash = h
+	}
+	return h, err
+}
+
+// Same reports whether two states are the same apart from timestamps.
+func (s *Store) Same(a, b *Entry) (bool, error) {
+	if a == nil || b == nil {
+		return a == b, nil
+	}
+	if a.Unreadable || b.Unreadable || a.Kind != b.Kind {
+		return false, nil
+	}
+	switch a.Kind {
+	case fsx.Link:
+		return a.Target == b.Target, nil
+	case fsx.Special:
+		return true, nil
+	case fsx.Dir:
+		return a.Mode == b.Mode, nil
+	}
+	if a.Mode != b.Mode || a.Size != b.Size {
+		return false, nil
+	}
+	ha, err := s.Hash(a)
+	if err != nil {
+		return false, err
+	}
+	hb, err := s.Hash(b)
+	return err == nil && ha != "" && ha == hb, err
+}
