@@ -101,6 +101,7 @@ type Meta struct {
 	Partial    bool       `json:"partial,omitempty"`
 	Status     string     `json:"status"`
 	Undone     bool       `json:"undone,omitempty"`
+	Fix        Raw        `json:"fix,omitempty"` // undo: the command that "undocmd fix" made work again
 	Roots      []Raw      `json:"roots"`
 	Ignore     [][]string `json:"ignore,omitempty"`
 	Args       []Raw      `json:"args,omitempty"`

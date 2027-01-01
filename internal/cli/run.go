@@ -160,6 +160,7 @@ func capture(st *store.Store, m *store.Meta, home string, watch []string) (*snap
 		w.Abort()
 		return nil, err
 	}
+	dropTrials(st)
 	if _, err := st.GC(st.Config.Keep, st.Config.KeepPrompts); err != nil {
 		warn("cannot delete old snapshots: %v", err)
 	}
@@ -392,6 +393,7 @@ func finish(st *store.Store, m *store.Meta, before []store.Entry, code int) erro
 	if err != nil {
 		return err
 	}
+	keepAfter(st, m, fs, changes)
 	count(m, changes)
 	m.Empty = m.Agent != "" && len(changes) == 0
 	m.Status, m.Exit, m.Ended = store.StatusDone, code, time.Now().UnixNano()

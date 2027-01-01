@@ -43,6 +43,9 @@ Usage:
                       go back to the state before the run
   undocmd redo [--yes]
                       reverse the last undo
+  undocmd fix [--whole] [--dry-run] [--yes] [--] COMMAND [ARGS]...
+                      when a test fails: find the run that broke it and take
+                      back only the part that is to blame
   undocmd list        show the history
   undocmd gc [--keep N]
                       delete old snapshots
@@ -79,6 +82,8 @@ func Main(args []string) int {
 		err = undoCmd(rest)
 	case "redo":
 		err = redoCmd(rest)
+	case "fix":
+		err = fixCmd(rest)
 	case "list":
 		err = listCmd(rest)
 	case "setup":

@@ -6,23 +6,37 @@
 [![Release](https://img.shields.io/github/v/release/Richie11747/undocmd?include_prereleases)](https://github.com/Richie11747/undocmd/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<img src="docs/demo.svg" width="670" alt="A cleanup script deletes .env and notes.md and changes cart.js. undocmd diff shows all three changes, and undocmd undo brings the files back.">
+Claude changed 40 things and now a test fails. Do you throw all of it away, or
+search by hand? Neither:
 
-undocmd saves the whole folder before a command starts. So it does not matter
-*how* a file was changed: by an agent's edit tool, `sed`, a script or `rm -rf`.
+```sh
+undocmd fix npm test
+```
+
+<img src="docs/fix.svg" width="780" alt="undocmd fix runs the tests on copies of the project, finds the prompt that broke them, and narrows it down to one line in cart.py. Only that line is taken back.">
+
+`undocmd fix` finds the prompt that broke it, and then the **smallest part** of
+that prompt that is to blame. It takes back only that part. The rest of the prompt
+stays, and so does everything after it, including your own edits. Before it changes
+anything, it has **run your test on a copy** and seen it work.
+
+And when everything has to go, `undocmd undo` is Ctrl+Z for the whole folder.
+It does not matter *how* a file was changed: by an agent's edit tool, `sed`, a
+script or `rm -rf`.
 
 - **Everything is included:** uncommitted work, `.env`, files in `.gitignore`
   and `.git` itself.
 - **No snapshot, no run.** If the snapshot cannot be completed, the command is
   not started.
-- **Undo does not overwrite your own later edits.** It reports a conflict
-  instead, and `redo` reverses an undo.
+- **Your own later edits are safe.** Undo reports a conflict instead of
+  overwriting them, and `redo` reverses an undo or a fix.
 - **Everything stays on your computer.** There is no account, server or
-  telemetry.
+  telemetry, and no AI decides anything.
 
 [Install](#install) ·
 [Quick start](#quick-start) ·
 [Claude Code](#claude-code) ·
+[How fix works](#how-fix-works) ·
 [Commands](#commands) ·
 [How undo works](#how-undo-works) ·
 [Limits](#limits) ·
@@ -88,7 +102,10 @@ $ undocmd undo
 undocmd run ./migrate.sh   # save the folder, run the command, record the changes
 undocmd diff               # what was added, changed and deleted
 undocmd undo               # back to the state before the run
+undocmd fix npm test       # or take back only what broke this command
 ```
+
+<img src="docs/demo.svg" width="670" alt="A cleanup script deletes .env and notes.md and changes cart.js. undocmd diff shows all three changes, and undocmd undo brings the files back.">
 
 ## Claude Code
 
@@ -103,6 +120,7 @@ both, because it looks at the folder and not at the tools.
 | changes by shell commands and scripts | yes | only in files Claude edited before | to the last commit |
 | uncommitted work deleted by `rm` | yes | only files Claude edited before | only if staged or stashed |
 | a deleted `.env` or other ignored file | yes | only files Claude edited before | no |
+| only the lines that broke a test | yes | no | by hand |
 | the conversation | no | yes | no |
 
 How it behaves:
@@ -113,6 +131,7 @@ How it behaves:
   leaving Claude Code, type `! undocmd undo --yes`.
 - With the next prompt, Claude is told what you took back, so it does not go on
   as if its changes were still there.
+- After `undocmd fix`, Claude is also told which command its change broke.
 - If the snapshot fails, the tool is not run and Claude says why.
 - In a project with 20,000 small files, the snapshot took 0.3 to 0.7 s once per
   prompt, and every other tool call 7 to 20 ms.
@@ -125,6 +144,44 @@ folder, because the snapshots are stored there. Claude Code then shows a warning
 
 [rewind]: https://code.claude.com/docs/en/checkpointing#limitations
 
+## How fix works
+
+Any command will do that ends with exit code 0 when all is well: a test, a build,
+a type check, or `undocmd fix "npm run lint && npm test"`.
+
+1. **Find the run.** It tries the command on copies of earlier states, newest
+   first, and halves the distance each time. With 50 prompts that usually takes about 10 tries.
+2. **Take it out.** The changes of that run are removed from the project *as it is
+   now*. Edits that came later are merged, line by line.
+3. **Make it smaller.** It looks for fewer changes that are enough, in up to 24
+   more tries. `--whole` skips this and takes back the whole run.
+4. **Ask.** You see the lines and decide. `redo` reverses it.
+
+What you can rely on:
+
+- Your files are not touched until you agree. The copies are deleted afterwards.
+- It does not make a test pass by throwing the test away. Tests that the run added
+  stay, unless nothing else helps. Then it says so.
+- If later work builds on the lines to blame, or two runs broke it, it says so and
+  changes nothing.
+- The history of Git stays as it is. The fix is a new, uncommitted change.
+
+In a project with 20,000 files and 8 runs, all of this took 3 seconds, plus the
+time of the command itself.
+
+Good to know:
+
+- "It works" means what your command means by it. If the test does not cover
+  something, `fix` cannot know about it. The same goes for tests that fail now and
+  then.
+- The copies use your installed `node_modules`. Other
+  [skipped folders](#skipped-folders) are missing there.
+- A command that looks for files under the full path of the project, such as a
+  Python package installed with `pip install -e`, sees your real files and not
+  the copy.
+- Your command really runs, several times. Do not use one that deploys something
+  or changes a shared database.
+
 ## Commands
 
 | Command | What it does |
@@ -132,7 +189,8 @@ folder, because the snapshots are stored there. Claude Code then shows a warning
 | `undocmd run [--watch PATH]... [--] COMMAND` | Take a snapshot of the current folder, then run the command |
 | `undocmd diff [ID] [--stat] [--file PATH]...` | Show what a run changed; `--stat` leaves out the lines |
 | `undocmd undo [ID] [--dry-run] [--file PATH]... [--force] [--yes]` | Go back to the state before a run; `--yes` does not ask |
-| `undocmd redo [--yes]` | Reverse the last undo |
+| `undocmd fix [--whole] [--dry-run] [--yes] COMMAND` | Find what broke a command and take back only that part |
+| `undocmd redo [--yes]` | Reverse the last undo or fix |
 | `undocmd list` | Show the history |
 | `undocmd gc [--keep N]` | Delete old snapshots |
 | `undocmd setup claude [--remove]` | Protect every prompt you give to Claude Code |

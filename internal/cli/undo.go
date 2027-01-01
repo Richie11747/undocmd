@@ -322,7 +322,11 @@ func redoCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Redo: reverse the undo of run %d (%s)\n", rec.Target, when(rec.Started))
+	what := "undo"
+	if rec.Fix != "" {
+		what = "fix"
+	}
+	fmt.Printf("Redo: reverse the %s of run %d (%s)\n", what, rec.Target, when(rec.Started))
 	if rec.Status == store.StatusApplying {
 		if err := restore.Lock(rootsOf(rec), rec.Opened); err != nil {
 			return err
