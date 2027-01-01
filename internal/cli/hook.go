@@ -195,6 +195,11 @@ func undoNews(st *store.Store, all []*store.Meta, session string, s *store.Sessi
 		if err != nil {
 			return "", err
 		}
+		if u.Fix != "" {
+			out = append(out, fmt.Sprintf("The user ran \"undocmd fix\", because %q failed since the prompt %q. Only the part of its changes that broke it was taken back, in: %s. Everything else is still in place. Do not make the same change again without checking that command.",
+				string(u.Fix), promptOf(m), paths(u, changes)))
+			continue
+		}
 		out = append(out, fmt.Sprintf("The user ran \"undocmd undo\". These files are now as they were before the prompt %q: %s.",
 			promptOf(m), paths(u, changes)))
 	}

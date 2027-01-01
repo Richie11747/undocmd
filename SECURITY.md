@@ -22,6 +22,11 @@ project instead of a public issue.
 - **A hostile command.** The command runs with your permissions. It can delete or
   read `~/.undocmd`, or change files outside the watched folders. undocmd is a
   safety net for mistakes, not a sandbox.
+- **The command given to `undocmd fix`.** It runs several times on copies in
+  `~/.undocmd/trials`, which include files such as `.env`. The copies keep your
+  project clean, but they are not a sandbox: the command can still use the network
+  and write anywhere you can. The copies are deleted at the end, or by the next
+  undocmd if this one was killed.
 - **Secrets at rest.** Snapshots are not encrypted. A secret you delete from a
   project stays in old snapshots until they expire. `undocmd gc --keep 0` deletes
   all runs except those still running. The last undo is kept for `redo`; to

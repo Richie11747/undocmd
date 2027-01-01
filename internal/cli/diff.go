@@ -256,12 +256,7 @@ func (d *differ) print(lines []hunkLine) {
 		text := strings.TrimRight(l.text, "\n")
 		if d.safe {
 			// Keep escape sequences in files from controlling the terminal.
-			text = strings.Map(func(r rune) rune {
-				if (r < 32 && r != '\t') || (r >= 0x7f && r < 0xa0) {
-					return '\uFFFD'
-				}
-				return r
-			}, text)
+			text = tame(text)
 		}
 		s := "    " + string(l.op) + text
 		switch l.op {
@@ -274,6 +269,16 @@ func (d *differ) print(lines []hunkLine) {
 		}
 		fmt.Fprintln(d.out, s)
 	}
+}
+
+// tame replaces control characters.
+func tame(text string) string {
+	return strings.Map(func(r rune) rune {
+		if (r < 32 && r != '\t') || (r >= 0x7f && r < 0xa0) {
+			return '\uFFFD'
+		}
+		return r
+	}, text)
 }
 
 // diffLines compares two files with Myers' algorithm and returns hunks with
